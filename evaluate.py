@@ -1,17 +1,14 @@
-"""Evaluate handwritten exam OCR models (CER/WER) + Gemini AI Judge rubric grading.
+"""Evaluate VLM handwritten exam OCR (CER/WER) + Gemini AI Judge rubric grading.
 
-Supports:
-  1. Zero-shot Gemini VLM baseline or fine-tuned Hugging Face model (VLM / TrOCR).
-  2. Side-by-side Raw vs. OpenCV-preprocessed CER/WER comparison (--compare-preprocess).
-  3. Gemini AI Judge with strict JSON schema, verbatim quote checks, and
-     confidence-gated routing (AUTO_APPROVED / ESCALATE / FLAGGED_FOR_TEACHER).
+Designed for full-page / paragraph handwritten datasets (e.g. GNHK, IAM_Sentences,
+or your custom exam dataset) with Qwen-VL, Gemma Vision, or Gemini Flash.
 
 Examples:
-    # Measure zero-shot Gemini baseline on local 30-page Truth Set
-    python evaluate.py --dataset-id ./truth_set --ocr-backend gemini --compare-preprocess
+    # 1) Zero-shot Qwen3-VL-4B baseline on GNHK full-page test split
+    python evaluate.py --dataset-id radhakrishnadeshpande/gnhk-pagelevel --split test --max-samples 30 --model-id unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit --compare-preprocess
 
-    # Evaluate your fine-tuned HF Hub model + Gemini AI Judge
-    python evaluate.py --dataset-id your-team/exam-ocr-data --model-id your-team/exam-ocr-v0 --rubric rubric.json
+    # 2) Zero-shot Gemini Flash baseline + AI Judge on GNHK test pages
+    python evaluate.py --dataset-id radhakrishnadeshpande/gnhk-pagelevel --split test --max-samples 30 --ocr-backend gemini --compare-preprocess --run-judge
 """
 
 from __future__ import annotations
@@ -54,27 +51,37 @@ def load_test_samples(
     image_col: str = "image",
     text_col: str = "text",
 ) -> list[dict[str, Any]]:
-    """Load (image, text, filename) samples from a local directory or HF Dataset."""
+    """Load (image, text, filename) samples from a local/Kaggle dir or HF Dataset."""
     local_dir = Path(dataset_id)
     samples: list[dict[str, Any]] = []
 
     if local_dir.exists() and local_dir.is_dir():
-        csv_path = local_dir / "ground_truth.csv"
-        json_path = local_dir / "ground_truth.json"
-        if csv_path.exists():
-            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-                rows = list(csv.DictReader(f))
-        elif json_path.exists():
-            rows = json.loads(json_path.read_text(encoding="utf-8"))
-        else:
-            raise FileNotFoundError(f"No ground_truth.csv or ground_truth.json in {local_dir}")
+        rows: list[dict[str, Any]] = []
+        for csv_name in ("ground_truth.csv", "metadata.csv"):
+            csv_path = local_dir / csv_name
+            if csv_path.exists():
+                with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                    rows = list(csv.DictReader(f))
+                break
+        if not rows:
+            json_path = local_dir / "ground_truth.json"
+            if json_path.exists():
+                rows = json.loads(json_path.read_text(encoding="utf-8"))
+            else:
+                raise FileNotFoundError(
+                    f"No ground_truth.csv, metadata.csv, or ground_truth.json in {local_dir}"
+                )
 
         for row in rows:
             row_split = row.get("split", split)
             if "split" in row and split and row_split != split:
                 continue
             rel_img = row.get(image_col) or row.get("image") or row.get("file_name")
-            txt = row.get(text_col) if text_col in row else row.get("text") or row.get("answer_text", "")
+            txt = (
+                row.get(text_col)
+                if text_col in row
+                else row.get("text") or row.get("answer_text", "")
+            )
             img_path = local_dir / rel_img
             samples.append(
                 {
@@ -94,8 +101,16 @@ def load_test_samples(
             if max_samples > 0 and idx >= max_samples:
                 break
             raw_img = row.get(image_col) or row.get("image") or row.get("image_path")
-            img = raw_img.convert("RGB") if isinstance(raw_img, Image.Image) else Image.open(raw_img).convert("RGB")
-            txt = row.get(text_col) if text_col in row else row.get("text") or row.get("answer_text", "")
+            img = (
+                raw_img.convert("RGB")
+                if isinstance(raw_img, Image.Image)
+                else Image.open(raw_img).convert("RGB")
+            )
+            txt = (
+                row.get(text_col)
+                if text_col in row
+                else row.get("text") or row.get("answer_text", "")
+            )
             samples.append(
                 {
                     "image": img,
@@ -172,7 +187,7 @@ def validate_judge_output(
     extracted_text: str,
     max_marks: float,
 ) -> dict[str, Any]:
-    """Deterministic anti-hallucination validator & HITL router (PDF Section 3 & 4)."""
+    """Deterministic anti-hallucination validator & HITL router."""
     breakdown = judge_json.get("concept_breakdown", [])
     concept_sum = round(sum(float(item.get("awarded_marks", 0.0)) for item in breakdown), 2)
     claimed = round(float(judge_json.get("ai_awarded_marks", 0.0)), 2)
@@ -217,34 +232,26 @@ def validate_judge_output(
     }
 
 
-def load_hf_ocr_predictor(model_id: str, track: str = "vlm"):
-    """Load a fine-tuned HF Hub model (VLM or TrOCR) via from_pretrained()."""
+def load_hf_vlm_predictor(model_id: str):
+    """Load a Qwen-VL / Gemma Vision model (base or LoRA adapter) via Unsloth or Transformers."""
     import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
-    if track == "trocr":
-        from transformers import TrOCRProcessor, VisionEncoderDecoderModel
+    try:
+        from unsloth import FastVisionModel
 
-        processor = TrOCRProcessor.from_pretrained(model_id)
-        model = VisionEncoderDecoderModel.from_pretrained(model_id).to(device).eval()
+        model, processor = FastVisionModel.from_pretrained(model_id, load_in_4bit=True)
+        FastVisionModel.for_inference(model)
+    except ImportError:
+        from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        def predict(image: Image.Image) -> str:
-            pixel_values = processor(images=image, return_tensors="pt").pixel_values.to(device)
-            with torch.no_grad():
-                ids = model.generate(pixel_values, max_new_tokens=128)
-            return processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
-
-        return predict
-
-    from transformers import AutoModelForImageTextToText, AutoProcessor
-
-    processor = AutoProcessor.from_pretrained(model_id)
-    model = AutoModelForImageTextToText.from_pretrained(
-        model_id,
-        torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-        device_map="auto" if device == "cuda" else None,
-    ).eval()
+        processor = AutoProcessor.from_pretrained(model_id)
+        model = AutoModelForImageTextToText.from_pretrained(
+            model_id,
+            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
+            device_map="auto" if device == "cuda" else None,
+        ).eval()
 
     def predict(image: Image.Image) -> str:
         messages = [
@@ -262,7 +269,7 @@ def load_hf_ocr_predictor(model_id: str, track: str = "vlm"):
         inputs = processor(text=[prompt_text], images=[image], return_tensors="pt", padding=True)
         inputs = {k: v.to(model.device) for k, v in inputs.items()}
         with torch.no_grad():
-            generated = model.generate(**inputs, max_new_tokens=512, do_sample=False)
+            generated = model.generate(**inputs, max_new_tokens=768, do_sample=False)
         trimmed = generated[:, inputs["input_ids"].shape[1] :]
         return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
@@ -287,7 +294,7 @@ def run_eval_pass(
     judge: GeminiClientWrapper | None = None,
     rubric: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Run OCR inference (+ optional Gemini AI Judge) over all test samples."""
+    """Run VLM OCR inference (+ optional Gemini AI Judge) over all test pages."""
     import jiwer
 
     refs: list[str] = []
@@ -322,11 +329,11 @@ def run_eval_pass(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate OCR model + Gemini AI Judge.")
+    parser = argparse.ArgumentParser(description="Evaluate Qwen/Gemma VLM OCR + Gemini AI Judge.")
     parser.add_argument(
         "--dataset-id",
-        default=os.environ.get("EXAM_DATASET_ID", "your-team/exam-ocr-data"),
-        help="HF Dataset ID or local directory with ground_truth.csv.",
+        default=os.environ.get("EXAM_DATASET_ID", "radhakrishnadeshpande/gnhk-pagelevel"),
+        help="HF Dataset ID or local/Kaggle folder path.",
     )
     parser.add_argument("--split", default="test", help="Dataset split to evaluate.")
     parser.add_argument("--image-col", default="image", help="Image column name.")
@@ -336,13 +343,14 @@ def main() -> None:
         "--ocr-backend",
         choices=["hf", "gemini"],
         default="hf",
-        help="Use fine-tuned Hugging Face model ('hf') or zero-shot Gemini ('gemini').",
+        help="Use Hugging Face VLM ('hf') or zero-shot Gemini ('gemini').",
     )
-    parser.add_argument("--track", choices=["vlm", "trocr"], default="vlm", help="HF model type.")
     parser.add_argument(
         "--model-id",
-        default=os.environ.get("EXAM_HUB_MODEL_ID", "your-team/exam-ocr-v0"),
-        help="Hugging Face model repo ID or local checkpoint path.",
+        default=os.environ.get(
+            "EXAM_HUB_MODEL_ID", "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit"
+        ),
+        help="Hugging Face VLM repo ID (base or fine-tuned) or local checkpoint path.",
     )
     parser.add_argument(
         "--gemini-model", default="gemini-2.5-flash", help="Gemini model for OCR/Judge."
@@ -379,7 +387,7 @@ def main() -> None:
         gemini_ocr = GeminiClientWrapper(model_name=args.gemini_model)
         predict_fn = gemini_ocr.transcribe
     else:
-        predict_fn = load_hf_ocr_predictor(args.model_id, track=args.track)
+        predict_fn = load_hf_vlm_predictor(args.model_id)
 
     report: dict[str, Any] = {}
     if args.compare_preprocess:

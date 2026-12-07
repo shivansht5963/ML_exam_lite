@@ -1,23 +1,20 @@
-"""Fine-tuning and Hugging Face Hub launcher for handwritten exam OCR.
+"""VLM fine-tuning and Hugging Face Hub launcher for full-page exam OCR.
 
-Supports two training tracks on free 16 GB T4 GPUs (Kaggle / Colab):
-  - Track B (`vlm`, default): 4-bit QLoRA fine-tuning of a Vision-Language Model
-    (e.g., Qwen3-VL / Qwen2.5-VL / Gemma 4) using Unsloth or HF PEFT fallback.
-  - Track A (`trocr`): Classic line-level TrOCR (`microsoft/trocr-base-handwritten`)
-    using Hugging Face Seq2SeqTrainer.
+Built exclusively for Vision-Language Models (Qwen3-VL, Qwen2.5-VL, Gemma 3/4)
+using 4-bit QLoRA (Unsloth FastVisionModel with transformers+peft fallback).
 
-Also includes a one-command utility (`--upload-dataset`) to push a local Truth Set
-folder (images + ground_truth.csv/json) to a private Hugging Face Dataset.
+Designed for GitHub-to-Kaggle automation:
+  - Source code lives on GitHub.
+  - Dataset ID, base VLM, and target HF Hub repo are passed via CLI/env from Kaggle.
+  - Supports Hugging Face datasets (e.g. `radhakrishnadeshpande/gnhk-pagelevel`)
+    or local/Kaggle directories (`/kaggle/input/...` with ground_truth.csv/json).
 
 Examples:
-    # 1) Upload your 30-50 page Truth Set once to Hugging Face Hub
-    python train.py --upload-dataset ./truth_set --dataset-id your-team/exam-ocr-data
+    # Fine-tune Qwen3-VL-4B on full-page GNHK and push adapter to Hugging Face Hub
+    python train.py --preprocess --dataset-id radhakrishnadeshpande/gnhk-pagelevel --hub-model-id your-user/exam-ocr-v0
 
-    # 2) Train VLM (Track B) with QLoRA and push adapter to Hugging Face Hub
-    python train.py --dataset-id your-team/exam-ocr-data --hub-model-id your-team/exam-ocr-v0
-
-    # 3) Train TrOCR (Track A) on cropped line datasets
-    python train.py --track trocr --dataset-id your-team/exam-lines --hub-model-id your-team/trocr-exam-v0
+    # Switch to Gemma 3 4B vision model without editing any code
+    python train.py --base-model unsloth/gemma-3-4b-it-bnb-4bit --dataset-id /kaggle/input/exam-pages --hub-model-id your-user/exam-ocr-gemma
 """
 
 from __future__ import annotations
@@ -38,34 +35,30 @@ DIPLOMATIC_PROMPT = (
 
 
 def _load_ground_truth_records(data_dir: Path) -> list[dict[str, str]]:
-    """Load (image_path, text) records from ground_truth.csv/.jsonl/.json."""
-    csv_path = data_dir / "ground_truth.csv"
-    if csv_path.exists():
-        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            return [
-                {"image": row["image"], "text": row["text"], "split": row.get("split", "train")}
-                for row in reader
-            ]
-
-    meta_csv = data_dir / "metadata.csv"
-    if meta_csv.exists():
-        with meta_csv.open("r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            return [
-                {
-                    "image": row.get("file_name") or row["image"],
-                    "text": row["text"],
-                    "split": row.get("split", "train"),
-                }
-                for row in reader
-            ]
+    """Load (image, text, split) records from ground_truth.csv, metadata.csv, or ground_truth.json."""
+    for csv_name in ("ground_truth.csv", "metadata.csv"):
+        csv_path = data_dir / csv_name
+        if csv_path.exists():
+            with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                return [
+                    {
+                        "image": row.get("file_name") or row["image"],
+                        "text": row.get("text") or row.get("answer_text", ""),
+                        "split": row.get("split", "train"),
+                    }
+                    for row in reader
+                ]
 
     json_path = data_dir / "ground_truth.json"
     if json_path.exists():
         rows = json.loads(json_path.read_text(encoding="utf-8"))
         return [
-            {"image": r["image"], "text": r["text"], "split": r.get("split", "train")}
+            {
+                "image": r.get("file_name") or r["image"],
+                "text": r.get("text") or r.get("answer_text", ""),
+                "split": r.get("split", "train"),
+            }
             for r in rows
         ]
 
@@ -81,7 +74,7 @@ def upload_local_dataset_to_hub(
     private: bool = True,
     preprocess_before_upload: bool = False,
 ) -> None:
-    """Push local exam photos + ground truth text to a Hugging Face Dataset."""
+    """Push local/Kaggle exam photos + ground truth text to a Hugging Face Dataset."""
     from datasets import Dataset, DatasetDict, Features, Image as HFImage, Value
 
     root = Path(data_dir)
@@ -96,20 +89,11 @@ def upload_local_dataset_to_hub(
             raise FileNotFoundError(f"Missing image referenced in label file: {img_path}")
         split_name = row.get("split", "train") or "train"
         bucket = split_buckets.setdefault(split_name, {"image": [], "text": [], "filename": []})
-        if preprocess_before_upload:
-            bucket["image"].append(preprocess_image(img_path))
-        else:
-            bucket["image"].append(str(img_path))
+        bucket["image"].append(preprocess_image(img_path) if preprocess_before_upload else str(img_path))
         bucket["text"].append(row["text"])
         bucket["filename"].append(row["image"])
 
-    features = Features(
-        {
-            "image": HFImage(),
-            "text": Value("string"),
-            "filename": Value("string"),
-        }
-    )
+    features = Features({"image": HFImage(), "text": Value("string"), "filename": Value("string")})
     ds_dict = DatasetDict(
         {split: Dataset.from_dict(cols, features=features) for split, cols in split_buckets.items()}
     )
@@ -123,34 +107,56 @@ def load_training_splits(
     image_col: str = "image",
     text_col: str = "text",
     val_ratio: float = 0.15,
+    max_samples: int = 0,
     seed: int = 42,
 ):
-    """Load train/validation splits from a Hugging Face Dataset or local folder."""
+    """Load train/validation splits from a Hugging Face Dataset or local/Kaggle folder."""
     from datasets import Dataset, DatasetDict, Image as HFImage, load_dataset
 
     local_path = Path(dataset_id)
     if local_path.exists() and local_path.is_dir():
         records = _load_ground_truth_records(local_path)
-        raw_ds = Dataset.from_dict(
-            {
-                image_col: [str(local_path / r["image"]) for r in records],
-                text_col: [r["text"] for r in records],
-            }
-        ).cast_column(image_col, HFImage())
-        ds: DatasetDict = raw_ds.train_test_split(test_size=val_ratio, seed=seed)
-        return ds["train"], ds["test"]
+        train_rows = [r for r in records if (r.get("split") or "train") == "train"]
+        val_rows = [r for r in records if r.get("split") in ("validation", "val", "test")]
+        if train_rows and val_rows:
+            train_ds = Dataset.from_dict(
+                {
+                    image_col: [str(local_path / r["image"]) for r in train_rows],
+                    text_col: [r["text"] for r in train_rows],
+                }
+            ).cast_column(image_col, HFImage())
+            val_ds = Dataset.from_dict(
+                {
+                    image_col: [str(local_path / r["image"]) for r in val_rows],
+                    text_col: [r["text"] for r in val_rows],
+                }
+            ).cast_column(image_col, HFImage())
+        else:
+            raw_ds = Dataset.from_dict(
+                {
+                    image_col: [str(local_path / r["image"]) for r in records],
+                    text_col: [r["text"] for r in records],
+                }
+            ).cast_column(image_col, HFImage())
+            split_ds: DatasetDict = raw_ds.train_test_split(test_size=val_ratio, seed=seed)
+            train_ds, val_ds = split_ds["train"], split_ds["test"]
+    else:
+        loaded = load_dataset(dataset_id)
+        if isinstance(loaded, DatasetDict):
+            if "train" in loaded and ("validation" in loaded or "test" in loaded):
+                val_key = "validation" if "validation" in loaded else "test"
+                train_ds, val_ds = loaded["train"], loaded[val_key]
+            else:
+                first_split = next(iter(loaded.keys()))
+                split_ds = loaded[first_split].train_test_split(test_size=val_ratio, seed=seed)
+                train_ds, val_ds = split_ds["train"], split_ds["test"]
+        else:
+            split_ds = loaded.train_test_split(test_size=val_ratio, seed=seed)
+            train_ds, val_ds = split_ds["train"], split_ds["test"]
 
-    loaded = load_dataset(dataset_id)
-    if isinstance(loaded, DatasetDict):
-        if "train" in loaded and ("validation" in loaded or "test" in loaded):
-            val_key = "validation" if "validation" in loaded else "test"
-            return loaded["train"], loaded[val_key]
-        first_split = next(iter(loaded.keys()))
-        split_ds = loaded[first_split].train_test_split(test_size=val_ratio, seed=seed)
-        return split_ds["train"], split_ds["test"]
-
-    split_ds = loaded.train_test_split(test_size=val_ratio, seed=seed)
-    return split_ds["train"], split_ds["test"]
+    if max_samples > 0:
+        train_ds = train_ds.select(range(min(max_samples, len(train_ds))))
+    return train_ds, val_ds
 
 
 def _format_vlm_sample(
@@ -160,11 +166,9 @@ def _format_vlm_sample(
     text_col: str,
     use_preprocess: bool,
 ) -> dict[str, Any]:
-    img = sample[image_col]
-    if use_preprocess:
-        img = preprocess_image(img)
-    else:
-        img = img.convert("RGB")
+    raw_img = sample.get(image_col) or sample.get("image") or sample.get("image_path")
+    img = preprocess_image(raw_img) if use_preprocess else raw_img.convert("RGB")
+    txt = sample.get(text_col) if text_col in sample else sample.get("text") or sample.get("answer_text", "")
     return {
         "messages": [
             {
@@ -176,18 +180,21 @@ def _format_vlm_sample(
             },
             {
                 "role": "assistant",
-                "content": [{"type": "text", "text": str(sample[text_col]).strip()}],
+                "content": [{"type": "text", "text": str(txt).strip()}],
             },
         ]
     }
 
 
 def train_vlm_qlora(args: argparse.Namespace) -> None:
-    """Track B: 4-bit QLoRA fine-tuning of Qwen3-VL / Gemma 4 via Unsloth or HF PEFT."""
+    """4-bit QLoRA fine-tuning of Qwen-VL / Gemma Vision via Unsloth or HF PEFT."""
     import torch
 
     train_ds, val_ds = load_training_splits(
-        args.dataset_id, image_col=args.image_col, text_col=args.text_col
+        args.dataset_id,
+        image_col=args.image_col,
+        text_col=args.text_col,
+        max_samples=args.max_samples,
     )
     train_conv = [
         _format_vlm_sample(
@@ -195,7 +202,7 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         )
         for row in train_ds
     ]
-    print(f"Prepared {len(train_conv)} training samples (held-out val: {len(val_ds)})")
+    print(f"Prepared {len(train_conv)} training pages (held-out val: {len(val_ds)})")
 
     try:
         from trl import SFTConfig, SFTTrainer
@@ -252,7 +259,7 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
     except ImportError as exc:
         if not args.allow_hf_fallback:
             raise RuntimeError(
-                "Unsloth is not installed. On Kaggle/Colab run `pip install unsloth`, "
+                "Unsloth is not installed. Run `pip install -q unsloth` on Kaggle/Colab, "
                 "or pass --allow-hf-fallback to use standard transformers + peft."
             ) from exc
 
@@ -313,7 +320,7 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
 
     model.save_pretrained(args.output_dir)
     tokenizer.save_pretrained(args.output_dir)
-    print(f"Saved fine-tuned adapter locally to {args.output_dir}")
+    print(f"Saved fine-tuned VLM adapter locally to {args.output_dir}")
 
     if not args.no_push:
         model.push_to_hub(args.hub_model_id, private=not args.public_model)
@@ -321,117 +328,17 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         print(f"Pushed model & processor to Hugging Face Hub: {args.hub_model_id}")
 
 
-def train_trocr(args: argparse.Namespace) -> None:
-    """Track A: Line-level TrOCR fine-tuning with Seq2SeqTrainer and CER tracking."""
-    import jiwer
-    import numpy as np
-    from transformers import (
-        Seq2SeqTrainer,
-        Seq2SeqTrainingArguments,
-        TrOCRProcessor,
-        VisionEncoderDecoderModel,
-        default_data_collator,
-    )
-
-    base_id = (
-        args.base_model
-        if "trocr" in args.base_model.lower()
-        else "microsoft/trocr-base-handwritten"
-    )
-    processor = TrOCRProcessor.from_pretrained(base_id)
-    model = VisionEncoderDecoderModel.from_pretrained(base_id)
-    model.config.decoder_start_token_id = processor.tokenizer.cls_token_id
-    model.config.pad_token_id = processor.tokenizer.pad_token_id
-    model.config.vocab_size = model.config.decoder.vocab_size
-    model.generation_config.max_new_tokens = 128
-
-    train_ds, val_ds = load_training_splits(
-        args.dataset_id, image_col=args.image_col, text_col=args.text_col
-    )
-
-    def transform(batch):
-        images = [
-            preprocess_image(img) if args.preprocess else img.convert("RGB")
-            for img in batch[args.image_col]
-        ]
-        pixel_values = processor(images=images, return_tensors="pt").pixel_values
-        labels = processor.tokenizer(
-            batch[args.text_col], padding="max_length", max_length=128, truncation=True
-        ).input_ids
-        labels = [
-            [tok if tok != processor.tokenizer.pad_token_id else -100 for tok in seq]
-            for seq in labels
-        ]
-        return {"pixel_values": pixel_values, "labels": labels}
-
-    train_proc = train_ds.with_transform(transform)
-    val_proc = val_ds.with_transform(transform)
-
-    def compute_metrics(pred):
-        pred_ids = pred.predictions
-        label_ids = np.where(pred.label_ids != -100, pred.label_ids, processor.tokenizer.pad_token_id)
-        pred_str = processor.batch_decode(pred_ids, skip_special_tokens=True)
-        label_str = processor.batch_decode(label_ids, skip_special_tokens=True)
-        return {
-            "cer": jiwer.cer(label_str, pred_str),
-            "wer": jiwer.wer(label_str, pred_str),
-        }
-
-    training_args = Seq2SeqTrainingArguments(
-        output_dir=args.output_dir,
-        per_device_train_batch_size=args.batch_size,
-        per_device_eval_batch_size=args.batch_size,
-        gradient_accumulation_steps=args.grad_accum,
-        predict_with_generate=True,
-        eval_strategy="epoch",
-        save_strategy="epoch",
-        num_train_epochs=args.epochs,
-        max_steps=args.max_steps,
-        learning_rate=args.lr,
-        fp16=os.environ.get("USE_CPU", "0") != "1",
-        logging_steps=10,
-        remove_unused_columns=False,
-        report_to="none",
-    )
-
-    trainer = Seq2SeqTrainer(
-        model=model,
-        tokenizer=processor.feature_extractor,
-        args=training_args,
-        compute_metrics=compute_metrics,
-        train_dataset=train_proc,
-        eval_dataset=val_proc,
-        data_collator=default_data_collator,
-    )
-    trainer.train()
-
-    model.save_pretrained(args.output_dir)
-    processor.save_pretrained(args.output_dir)
-    print(f"Saved TrOCR model locally to {args.output_dir}")
-
-    if not args.no_push:
-        model.push_to_hub(args.hub_model_id, private=not args.public_model)
-        processor.push_to_hub(args.hub_model_id, private=not args.public_model)
-        print(f"Pushed TrOCR model & processor to Hugging Face Hub: {args.hub_model_id}")
-
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train handwritten exam OCR and push to HF Hub.")
-    parser.add_argument(
-        "--track",
-        choices=["vlm", "trocr"],
-        default="vlm",
-        help="Training track: 'vlm' (Qwen/Gemma QLoRA) or 'trocr' (line-level TrOCR).",
-    )
+    parser = argparse.ArgumentParser(description="Fine-tune Qwen/Gemma VLM for full-page exam OCR.")
     parser.add_argument(
         "--base-model",
-        default="unsloth/Qwen2.5-VL-7B-Instruct-bnb-4bit",
-        help="Base HF model ID (e.g. Qwen3-VL/Qwen2.5-VL/Gemma 4 or microsoft/trocr-base-handwritten).",
+        default=os.environ.get("EXAM_BASE_MODEL", "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit"),
+        help="Base VLM (e.g. unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit or unsloth/gemma-3-4b-it-bnb-4bit).",
     )
     parser.add_argument(
         "--dataset-id",
-        default=os.environ.get("EXAM_DATASET_ID", "your-team/exam-ocr-data"),
-        help="Hugging Face Dataset ID or local directory with ground_truth.csv.",
+        default=os.environ.get("EXAM_DATASET_ID", "radhakrishnadeshpande/gnhk-pagelevel"),
+        help="Hugging Face Dataset ID or local/Kaggle folder path.",
     )
     parser.add_argument(
         "--hub-model-id",
@@ -440,6 +347,7 @@ def main() -> None:
     )
     parser.add_argument("--image-col", default="image", help="Image column name.")
     parser.add_argument("--text-col", default="text", help="Ground truth text column name.")
+    parser.add_argument("--max-samples", type=int, default=0, help="Limit training pages (0 = all).")
     parser.add_argument("--output-dir", default="./checkpoints", help="Local checkpoint directory.")
     parser.add_argument("--epochs", type=int, default=3, help="Number of training epochs.")
     parser.add_argument("--max-steps", type=int, default=-1, help="Optional max steps override.")
@@ -459,7 +367,7 @@ def main() -> None:
     parser.add_argument(
         "--upload-dataset",
         default=None,
-        help="If set, upload this local folder to --dataset-id on Hugging Face Hub and exit.",
+        help="If set, upload this local/Kaggle folder to --dataset-id on HF Hub and exit.",
     )
     args = parser.parse_args()
 
@@ -472,10 +380,7 @@ def main() -> None:
         )
         return
 
-    if args.track == "trocr":
-        train_trocr(args)
-    else:
-        train_vlm_qlora(args)
+    train_vlm_qlora(args)
 
 
 if __name__ == "__main__":
