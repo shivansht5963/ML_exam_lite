@@ -262,15 +262,20 @@ def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
             device_map={"": 0} if device == "cuda" else None,
         ).eval()
 
-    if hasattr(processor, "image_processor") and hasattr(processor.image_processor, "max_pixels"):
-        processor.image_processor.max_pixels = max_pixels
-
     def predict(image: Image.Image) -> str:
+        w, h = image.size
+        if w * h > max_pixels:
+            scale = (max_pixels / float(w * h)) ** 0.5
+            image = image.resize(
+                (max(1, int(w * scale)), max(1, int(h * scale))),
+                Image.Resampling.LANCZOS,
+            )
+
         messages = [
             {
                 "role": "user",
                 "content": [
-                    {"type": "image", "image": image},
+                    {"type": "image"},
                     {"type": "text", "text": DIPLOMATIC_PROMPT},
                 ],
             }
@@ -278,10 +283,15 @@ def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
         prompt_text = processor.apply_chat_template(
             messages, tokenize=False, add_generation_prompt=True
         )
-        inputs = processor(text=[prompt_text], images=[image], return_tensors="pt", padding=True)
+        inputs = processor(
+            images=[image],
+            text=[prompt_text],
+            add_special_tokens=False,
+            return_tensors="pt",
+        )
         inputs = {k: v.to(model.device) for k, v in inputs.items()}
         with torch.no_grad():
-            generated = model.generate(**inputs, max_new_tokens=512, do_sample=False)
+            generated = model.generate(**inputs, max_new_tokens=512, do_sample=False, use_cache=True)
         trimmed = generated[:, inputs["input_ids"].shape[1] :]
         return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
