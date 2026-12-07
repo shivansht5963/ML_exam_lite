@@ -415,7 +415,17 @@ def main() -> None:
         gemini_ocr = GeminiClientWrapper(model_name=args.gemini_model)
         predict_fn = gemini_ocr.transcribe
     else:
-        predict_fn = load_hf_vlm_predictor(args.model_id)
+        model_id = args.model_id
+        if not Path(model_id).exists():
+            for prefix in ("your-hf-username/", "your-team/"):
+                if model_id.startswith(prefix):
+                    model_id = model_id[len(prefix) :]
+                    break
+            if "/" not in model_id:
+                from huggingface_hub import HfApi
+
+                model_id = f"{HfApi().whoami()['name']}/{model_id}"
+        predict_fn = load_hf_vlm_predictor(model_id)
 
     report: dict[str, Any] = {}
     if args.compare_preprocess:

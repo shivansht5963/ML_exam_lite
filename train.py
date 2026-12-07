@@ -328,9 +328,27 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
     print(f"Saved fine-tuned VLM adapter locally to {args.output_dir}")
 
     if not args.no_push:
-        model.push_to_hub(args.hub_model_id, private=not args.public_model)
-        tokenizer.push_to_hub(args.hub_model_id, private=not args.public_model)
-        print(f"Pushed model & processor to Hugging Face Hub: {args.hub_model_id}")
+        target_repo = resolve_hub_repo_id(args.hub_model_id)
+        model.push_to_hub(target_repo, private=not args.public_model)
+        tokenizer.push_to_hub(target_repo, private=not args.public_model)
+        print(f"Pushed model & processor to Hugging Face Hub: {target_repo}")
+
+
+def resolve_hub_repo_id(repo_id: str) -> str:
+    """Auto-fill the logged-in HF username when given a bare name or placeholder prefix."""
+    local_path = Path(repo_id)
+    if local_path.exists():
+        return repo_id
+    for prefix in ("your-hf-username/", "your-team/"):
+        if repo_id.startswith(prefix):
+            repo_id = repo_id[len(prefix) :]
+            break
+    if "/" in repo_id:
+        return repo_id
+    from huggingface_hub import HfApi
+
+    username = HfApi().whoami()["name"]
+    return f"{username}/{repo_id}"
 
 
 def main() -> None:
@@ -379,7 +397,7 @@ def main() -> None:
     if args.upload_dataset:
         upload_local_dataset_to_hub(
             args.upload_dataset,
-            args.dataset_id,
+            resolve_hub_repo_id(args.dataset_id),
             private=not args.public_model,
             preprocess_before_upload=args.preprocess,
         )
