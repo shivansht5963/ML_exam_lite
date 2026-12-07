@@ -239,31 +239,28 @@ def validate_judge_output(
 
 
 def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
-    """Load a Qwen-VL / Gemma Vision model (base or LoRA adapter) without T4 compile hangs."""
+    """Load a Qwen-VL / Gemma Vision model cleanly on a single GPU without T4 compile stalls."""
+    os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
     os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
     import torch
-
-    # Prevent PyTorch Inductor / torch.compile stalls on Turing T4 GPUs (CC 7.5).
-    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
-        torch._dynamo.config.disable = True
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"Loading VLM '{model_id}' on {device}...", flush=True)
 
     try:
+        from unsloth import FastVisionModel
+
+        model, processor = FastVisionModel.from_pretrained(model_id, load_in_4bit=True)
+        FastVisionModel.for_inference(model)
+    except ImportError:
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         processor = AutoProcessor.from_pretrained(model_id)
         model = AutoModelForImageTextToText.from_pretrained(
             model_id,
-            torch_dtype=torch.float16 if device == "cuda" else torch.float32,
-            device_map="auto" if device == "cuda" else None,
+            dtype=torch.float16 if device == "cuda" else torch.float32,
+            device_map={"": 0} if device == "cuda" else None,
         ).eval()
-    except Exception:
-        from unsloth import FastVisionModel
-
-        model, processor = FastVisionModel.from_pretrained(model_id, load_in_4bit=True)
-        FastVisionModel.for_inference(model)
 
     if hasattr(processor, "image_processor") and hasattr(processor.image_processor, "max_pixels"):
         processor.image_processor.max_pixels = max_pixels

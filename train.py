@@ -188,12 +188,9 @@ def _format_vlm_sample(
 
 def train_vlm_qlora(args: argparse.Namespace) -> None:
     """4-bit QLoRA fine-tuning of Qwen-VL / Gemma Vision via Unsloth or HF PEFT."""
+    os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
     os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
     import torch
-
-    # Prevent PyTorch Inductor / torch.compile stalls on Turing T4 GPUs (CC 7.5).
-    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
-        torch._dynamo.config.disable = True
 
     train_ds, val_ds = load_training_splits(
         args.dataset_id,
