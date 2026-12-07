@@ -18,6 +18,7 @@ import csv
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -93,10 +94,15 @@ def load_test_samples(
     else:
         from datasets import DatasetDict, load_dataset
 
-        ds = load_dataset(dataset_id)
-        if isinstance(ds, DatasetDict):
-            chosen = split if split in ds else next(iter(ds.keys()))
-            ds = ds[chosen]
+        print(f"Loading dataset '{dataset_id}' (split='{split}')...", flush=True)
+        try:
+            slice_expr = f"{split}[:{max_samples}]" if max_samples > 0 else split
+            ds = load_dataset(dataset_id, split=slice_expr)
+        except Exception:
+            ds = load_dataset(dataset_id)
+            if isinstance(ds, DatasetDict):
+                chosen = split if split in ds else next(iter(ds.keys()))
+                ds = ds[chosen]
         for idx, row in enumerate(ds):
             if max_samples > 0 and idx >= max_samples:
                 break
@@ -232,18 +238,19 @@ def validate_judge_output(
     }
 
 
-def load_hf_vlm_predictor(model_id: str):
-    """Load a Qwen-VL / Gemma Vision model (base or LoRA adapter) via Unsloth or Transformers."""
+def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
+    """Load a Qwen-VL / Gemma Vision model (base or LoRA adapter) without T4 compile hangs."""
+    os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
     import torch
 
+    # Prevent PyTorch Inductor / torch.compile stalls on Turing T4 GPUs (CC 7.5).
+    if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
+        torch._dynamo.config.disable = True
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Loading VLM '{model_id}' on {device}...", flush=True)
 
     try:
-        from unsloth import FastVisionModel
-
-        model, processor = FastVisionModel.from_pretrained(model_id, load_in_4bit=True)
-        FastVisionModel.for_inference(model)
-    except ImportError:
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
         processor = AutoProcessor.from_pretrained(model_id)
@@ -252,6 +259,14 @@ def load_hf_vlm_predictor(model_id: str):
             torch_dtype=torch.float16 if device == "cuda" else torch.float32,
             device_map="auto" if device == "cuda" else None,
         ).eval()
+    except Exception:
+        from unsloth import FastVisionModel
+
+        model, processor = FastVisionModel.from_pretrained(model_id, load_in_4bit=True)
+        FastVisionModel.for_inference(model)
+
+    if hasattr(processor, "image_processor") and hasattr(processor.image_processor, "max_pixels"):
+        processor.image_processor.max_pixels = max_pixels
 
     def predict(image: Image.Image) -> str:
         messages = [
@@ -269,7 +284,7 @@ def load_hf_vlm_predictor(model_id: str):
         inputs = processor(text=[prompt_text], images=[image], return_tensors="pt", padding=True)
         inputs = {k: v.to(model.device) for k, v in inputs.items()}
         with torch.no_grad():
-            generated = model.generate(**inputs, max_new_tokens=768, do_sample=False)
+            generated = model.generate(**inputs, max_new_tokens=512, do_sample=False)
         trimmed = generated[:, inputs["input_ids"].shape[1] :]
         return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
@@ -301,19 +316,32 @@ def run_eval_pass(
     hyps: list[str] = []
     per_sample: list[dict[str, Any]] = []
 
-    for sample in samples:
+    total = len(samples)
+    mode_label = "OpenCV-cleaned" if use_preprocess else "Raw"
+    print(f"\n--- Running {mode_label} pass on {total} page(s) ---", flush=True)
+
+    for idx, sample in enumerate(samples, start=1):
+        t0 = time.perf_counter()
         img = preprocess_image(sample["image"]) if use_preprocess else sample["image"]
         pred = predict_fn(img)
         gt = sample["text"].strip()
         refs.append(gt)
         hyps.append(pred)
 
+        cer_val = round(float(jiwer.cer(gt, pred)), 4)
+        wer_val = round(float(jiwer.wer(gt, pred)), 4)
+        elapsed = time.perf_counter() - t0
+        print(
+            f"[{idx}/{total}] {sample['filename']} | CER={cer_val:.4f} | WER={wer_val:.4f} ({elapsed:.1f}s)",
+            flush=True,
+        )
+
         entry: dict[str, Any] = {
             "filename": sample["filename"],
             "ground_truth": gt,
             "prediction": pred,
-            "cer": round(float(jiwer.cer(gt, pred)), 4),
-            "wer": round(float(jiwer.wer(gt, pred)), 4),
+            "cer": cer_val,
+            "wer": wer_val,
         }
         if judge is not None and rubric is not None:
             raw_judge = judge.judge_answer(
