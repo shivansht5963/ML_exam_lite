@@ -18,7 +18,9 @@ import csv
 import json
 import os
 import re
+import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -291,11 +293,111 @@ def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
         )
         inputs = {k: v.to(model.device) for k, v in inputs.items()}
         with torch.no_grad():
-            generated = model.generate(**inputs, max_new_tokens=512, do_sample=False, use_cache=True)
+            generated = model.generate(
+                **inputs,
+                max_new_tokens=512,
+                do_sample=False,
+                use_cache=True,
+                repetition_penalty=1.05,
+            )
         trimmed = generated[:, inputs["input_ids"].shape[1] :]
         return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
 
     return predict
+
+
+def resolve_hub_repo_id(repo_id: str) -> str:
+    """Auto-fill the logged-in HF username when given a bare name or placeholder prefix."""
+    if Path(repo_id).exists():
+        return repo_id
+    for prefix in ("your-hf-username/", "your-team/"):
+        if repo_id.startswith(prefix):
+            repo_id = repo_id[len(prefix) :]
+            break
+    if "/" in repo_id:
+        return repo_id
+    from huggingface_hub import HfApi
+
+    username = HfApi().whoami()["name"]
+    return f"{username}/{repo_id}"
+
+
+def upload_report_to_hub(
+    report: dict[str, Any],
+    results_repo: str,
+    metadata: dict[str, Any],
+) -> str:
+    """Upload full JSON + tabular CSV evaluation results to a private HF Dataset repo."""
+    from huggingface_hub import HfApi
+
+    target_repo = resolve_hub_repo_id(results_repo)
+    api = HfApi()
+    api.create_repo(repo_id=target_repo, repo_type="dataset", private=True, exist_ok=True)
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    payload = {"metadata": metadata, **report}
+
+    rows: list[dict[str, Any]] = []
+    if "raw" in report and "preprocessed" in report:
+        for r_row, c_row in zip(report["raw"]["samples"], report["preprocessed"]["samples"]):
+            rows.append(
+                {
+                    "filename": c_row["filename"],
+                    "raw_cer": r_row["cer"],
+                    "raw_wer": r_row["wer"],
+                    "clean_cer": c_row["cer"],
+                    "clean_wer": c_row["wer"],
+                    "ground_truth": c_row["ground_truth"],
+                    "raw_prediction": r_row["prediction"],
+                    "clean_prediction": c_row["prediction"],
+                }
+            )
+    else:
+        for row in report.get("eval", {}).get("samples", []):
+            rows.append(
+                {
+                    "filename": row["filename"],
+                    "cer": row["cer"],
+                    "wer": row["wer"],
+                    "ground_truth": row["ground_truth"],
+                    "prediction": row["prediction"],
+                }
+            )
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        json_file = tmp / "eval_report.json"
+        json_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+        csv_file = tmp / "results.csv"
+        if rows:
+            with csv_file.open("w", encoding="utf-8", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+
+        uploads = [
+            (json_file, "latest_eval_report.json"),
+            (json_file, f"runs/{timestamp}_eval_report.json"),
+        ]
+        if rows:
+            uploads.extend(
+                [
+                    (csv_file, "results.csv"),
+                    (csv_file, f"runs/{timestamp}_results.csv"),
+                ]
+            )
+        for local_path, repo_path in uploads:
+            api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=repo_path,
+                repo_id=target_repo,
+                repo_type="dataset",
+            )
+
+    url = f"https://huggingface.co/datasets/{target_repo}"
+    print(f"Uploaded evaluation JSON & CSV to Hugging Face Hub -> {url}", flush=True)
+    return url
 
 
 def compute_ocr_metrics(refs: list[str], hyps: list[str]) -> dict[str, float]:
@@ -313,11 +415,19 @@ def run_eval_pass(
     predict_fn,
     *,
     use_preprocess: bool,
+    remove_lines: bool = False,
     judge: GeminiClientWrapper | None = None,
     rubric: dict[str, Any] | None = None,
+    checkpoint_path: Path | None = None,
+    checkpoint_every: int = 10,
 ) -> dict[str, Any]:
     """Run VLM OCR inference (+ optional Gemini AI Judge) over all test pages."""
     import jiwer
+
+    try:
+        import torch
+    except ImportError:
+        torch = None
 
     refs: list[str] = []
     hyps: list[str] = []
@@ -329,7 +439,11 @@ def run_eval_pass(
 
     for idx, sample in enumerate(samples, start=1):
         t0 = time.perf_counter()
-        img = preprocess_image(sample["image"]) if use_preprocess else sample["image"]
+        img = (
+            preprocess_image(sample["image"], remove_lines=remove_lines)
+            if use_preprocess
+            else sample["image"]
+        )
         pred = predict_fn(img)
         gt = sample["text"].strip()
         refs.append(gt)
@@ -358,6 +472,13 @@ def run_eval_pass(
                 raw_judge, extracted_text=pred, max_marks=float(rubric["max_marks"])
             )
         per_sample.append(entry)
+
+        if checkpoint_path is not None and checkpoint_every > 0 and idx % checkpoint_every == 0:
+            partial = {"summary": compute_ocr_metrics(refs, hyps), "samples": per_sample}
+            checkpoint_path.write_text(json.dumps(partial, indent=2), encoding="utf-8")
+
+        if torch is not None and torch.cuda.is_available() and idx % 25 == 0:
+            torch.cuda.empty_cache()
 
     summary = compute_ocr_metrics(refs, hyps)
     return {"summary": summary, "samples": per_sample}
@@ -392,6 +513,11 @@ def main() -> None:
     )
     parser.add_argument("--preprocess", action="store_true", help="Apply OpenCV preprocessing.")
     parser.add_argument(
+        "--remove-lines",
+        action="store_true",
+        help="Also attenuate notebook ruled lines during OpenCV preprocessing.",
+    )
+    parser.add_argument(
         "--compare-preprocess",
         action="store_true",
         help="Run both Raw and OpenCV-cleaned passes and report CER reduction.",
@@ -399,6 +525,17 @@ def main() -> None:
     parser.add_argument("--run-judge", action="store_true", help="Run Gemini AI Judge rubric check.")
     parser.add_argument("--rubric", default=None, help="Path to rubric JSON file.")
     parser.add_argument("--output-json", default=None, help="Optional path to save full JSON report.")
+    parser.add_argument(
+        "--results-repo",
+        default=os.environ.get("EXAM_RESULTS_REPO", None),
+        help="Optional HF Dataset repo ID to store eval JSON + CSV (e.g. 'exam-ocr-results').",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=10,
+        help="Save partial checkpoint every N pages when --output-json is set.",
+    )
     args = parser.parse_args()
 
     samples = load_test_samples(
@@ -418,26 +555,34 @@ def main() -> None:
     )
 
     judge = GeminiClientWrapper(model_name=args.gemini_model) if args.run_judge else None
+    resolved_model_id = args.gemini_model
     if args.ocr_backend == "gemini":
         gemini_ocr = GeminiClientWrapper(model_name=args.gemini_model)
         predict_fn = gemini_ocr.transcribe
     else:
-        model_id = args.model_id
-        if not Path(model_id).exists():
-            for prefix in ("your-hf-username/", "your-team/"):
-                if model_id.startswith(prefix):
-                    model_id = model_id[len(prefix) :]
-                    break
-            if "/" not in model_id:
-                from huggingface_hub import HfApi
+        resolved_model_id = resolve_hub_repo_id(args.model_id)
+        predict_fn = load_hf_vlm_predictor(resolved_model_id)
 
-                model_id = f"{HfApi().whoami()['name']}/{model_id}"
-        predict_fn = load_hf_vlm_predictor(model_id)
-
+    ckpt_path = Path(args.output_json).with_suffix(".partial.json") if args.output_json else None
     report: dict[str, Any] = {}
     if args.compare_preprocess:
-        raw_res = run_eval_pass(samples, predict_fn, use_preprocess=False)
-        clean_res = run_eval_pass(samples, predict_fn, use_preprocess=True, judge=judge, rubric=rubric)
+        raw_res = run_eval_pass(
+            samples,
+            predict_fn,
+            use_preprocess=False,
+            checkpoint_path=ckpt_path,
+            checkpoint_every=args.checkpoint_every,
+        )
+        clean_res = run_eval_pass(
+            samples,
+            predict_fn,
+            use_preprocess=True,
+            remove_lines=args.remove_lines,
+            judge=judge,
+            rubric=rubric,
+            checkpoint_path=ckpt_path,
+            checkpoint_every=args.checkpoint_every,
+        )
         cer_delta = round(raw_res["summary"]["cer"] - clean_res["summary"]["cer"], 4)
         report = {
             "raw": raw_res,
@@ -451,7 +596,14 @@ def main() -> None:
         )
     else:
         res = run_eval_pass(
-            samples, predict_fn, use_preprocess=args.preprocess, judge=judge, rubric=rubric
+            samples,
+            predict_fn,
+            use_preprocess=args.preprocess,
+            remove_lines=args.remove_lines,
+            judge=judge,
+            rubric=rubric,
+            checkpoint_path=ckpt_path,
+            checkpoint_every=args.checkpoint_every,
         )
         report = {"eval": res}
         print(
@@ -459,9 +611,27 @@ def main() -> None:
             f"(n={len(samples)}, preprocess={args.preprocess})"
         )
 
+    if ckpt_path is not None and ckpt_path.exists():
+        ckpt_path.unlink()
+
     if args.output_json:
         Path(args.output_json).write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Saved evaluation report -> {args.output_json}")
+
+    if args.results_repo:
+        upload_report_to_hub(
+            report,
+            args.results_repo,
+            metadata={
+                "dataset_id": args.dataset_id,
+                "split": args.split,
+                "model_id": resolved_model_id,
+                "ocr_backend": args.ocr_backend,
+                "num_samples": len(samples),
+                "compare_preprocess": args.compare_preprocess,
+                "preprocess": args.preprocess,
+            },
+        )
 
 
 if __name__ == "__main__":

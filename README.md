@@ -36,20 +36,22 @@ ML_exam_lite/
 3. Whenever a new dataset or base VLM arrives, **only change `DATASET_ID` or `BASE_MODEL` in Cell 4**:
 
 ```python
-MODE = "eval_baseline"  # "eval_baseline" | "train" | "eval_finetuned"
+MODE = "eval_baseline"  # "eval_baseline" | "eval_preprocess_only" | "train" | "eval_finetuned"
 DATASET_ID = "radhakrishnadeshpande/gnhk-pagelevel"
 BASE_MODEL = "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit"  # or "unsloth/gemma-3-4b-it-bnb-4bit"
-HUB_MODEL_ID = "your-hf-username/exam-ocr-v0"
+HUB_MODEL_ID = "exam-ocr-v0"
+RESULTS_REPO = "exam-ocr-results"  # Private HF Dataset storing JSON + CSV results
+MAX_SAMPLES = 0  # 0 = run the whole dataset
 ```
 
 ## CLI Quick Reference
 
 ```bash
-# 1) Test zero-shot Qwen3-VL-4B baseline (Raw vs OpenCV cleaned) on GNHK full pages
-python evaluate.py --dataset-id radhakrishnadeshpande/gnhk-pagelevel --split test --max-samples 30 --model-id unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit --compare-preprocess
+# 1) Full-dataset evaluation (OpenCV cleaned) + upload JSON & CSV to Hugging Face Cloud
+python evaluate.py --dataset-id radhakrishnadeshpande/gnhk-pagelevel --split test --preprocess --output-json eval_report.json --results-repo exam-ocr-results
 
-# 2) Test zero-shot Gemini Flash + AI Judge
-python evaluate.py --dataset-id radhakrishnadeshpande/gnhk-pagelevel --split test --max-samples 30 --ocr-backend gemini --compare-preprocess --run-judge
+# 2) Raw vs OpenCV-cleaned comparison + upload to Hugging Face Cloud
+python evaluate.py --dataset-id radhakrishnadeshpande/gnhk-pagelevel --split test --compare-preprocess --output-json eval_report.json --results-repo exam-ocr-results
 
 # 3) Fine-tune Qwen3-VL or Gemma 3 with 4-bit QLoRA and push straight to HF Hub
 python train.py --preprocess --dataset-id radhakrishnadeshpande/gnhk-pagelevel --base-model unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit --hub-model-id your-hf-username/exam-ocr-v0

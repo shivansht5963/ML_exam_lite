@@ -66,22 +66,55 @@ def _order_quad_points(pts: np.ndarray) -> np.ndarray:
     return rect
 
 
+def _quad_angles_valid(rect: np.ndarray, min_deg: float = 55.0, max_deg: float = 125.0) -> bool:
+    """Return True if all 4 interior angles of the ordered quad look rectangular."""
+    for i in range(4):
+        p0 = rect[i]
+        p1 = rect[(i - 1) % 4]
+        p2 = rect[(i + 1) % 4]
+        v1 = p1 - p0
+        v2 = p2 - p0
+        denom = float(np.linalg.norm(v1) * np.linalg.norm(v2))
+        if denom < 1e-6:
+            return False
+        cos_theta = float(np.clip(np.dot(v1, v2) / denom, -1.0, 1.0))
+        angle = float(np.degrees(np.arccos(cos_theta)))
+        if angle < min_deg or angle > max_deg:
+            return False
+    return True
+
+
 def perspective_warp_document(
     bgr: np.ndarray,
-    min_area_ratio: float = 0.35,
+    min_area_ratio: float = 0.50,
 ) -> tuple[np.ndarray, bool]:
-    """Detect the largest 4-corner sheet contour and warp it to a top-down view."""
+    """Detect a clear outer 4-corner sheet boundary and warp to a top-down view.
+
+    Uses morphological closing on a downscaled copy so internal handwriting and
+    ruled lines are ignored. Only warps when a strictly convex, nearly-rectangular
+    page boundary covering >= 50% of the image is found; otherwise returns as-is
+    so text near margins is never accidentally cropped.
+    """
     h, w = bgr.shape[:2]
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blurred, 50, 150)
+    scale = min(1.0, 600.0 / float(max(h, w)))
+    small = (
+        cv2.resize(bgr, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+        if scale < 1.0
+        else bgr
+    )
+    sh, sw = small.shape[:2]
+
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    closed = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    blurred = cv2.GaussianBlur(closed, (7, 7), 0)
+    edges = cv2.Canny(blurred, 40, 130)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=1)
 
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return bgr, False
 
-    img_area = float(h * w)
+    img_area = float(sh * sw)
     contours = sorted(contours, key=cv2.contourArea, reverse=True)[:5]
 
     for contour in contours:
@@ -89,27 +122,31 @@ def perspective_warp_document(
         if area < img_area * min_area_ratio:
             continue
         peri = cv2.arcLength(contour, True)
-        approx = cv2.approxPolyDP(contour, 0.02 * peri, True)
-        if len(approx) == 4:
-            rect = _order_quad_points(approx.reshape(4, 2).astype("float32"))
-            tl, tr, br, bl = rect
-            width_a = np.linalg.norm(br - bl)
-            width_b = np.linalg.norm(tr - tl)
-            max_w = max(int(max(width_a, width_b)), 1)
+        approx = cv2.approxPolyDP(contour, 0.025 * peri, True)
+        if len(approx) != 4 or not cv2.isContourConvex(approx):
+            continue
 
-            height_a = np.linalg.norm(tr - br)
-            height_b = np.linalg.norm(tl - bl)
-            max_h = max(int(max(height_a, height_b)), 1)
+        rect_small = _order_quad_points(approx.reshape(4, 2).astype("float32"))
+        if not _quad_angles_valid(rect_small):
+            continue
 
-            dst = np.array(
-                [[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]],
-                dtype="float32",
-            )
-            matrix = cv2.getPerspectiveTransform(rect, dst)
-            warped = cv2.warpPerspective(
-                bgr, matrix, (max_w, max_h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255)
-            )
-            return warped, True
+        rect = rect_small / scale
+        tl, tr, br, bl = rect
+        max_w = max(int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl))), 1)
+        max_h = max(int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl))), 1)
+        aspect = max_w / float(max_h)
+        if aspect < 0.4 or aspect > 2.5:
+            continue
+
+        dst = np.array(
+            [[0, 0], [max_w - 1, 0], [max_w - 1, max_h - 1], [0, max_h - 1]],
+            dtype="float32",
+        )
+        matrix = cv2.getPerspectiveTransform(rect, dst)
+        warped = cv2.warpPerspective(
+            bgr, matrix, (max_w, max_h), flags=cv2.INTER_CUBIC, borderValue=(255, 255, 255)
+        )
+        return warped, True
 
     return bgr, False
 
@@ -166,56 +203,62 @@ def deskew_image(bgr: np.ndarray, max_skew_deg: float = 15.0) -> np.ndarray:
 
 
 def remove_shadows(bgr: np.ndarray) -> np.ndarray:
-    """Normalize uneven lighting/shadows while preserving faint blue/black ink.
+    """Smoothly normalize uneven lighting/shadows without creating blotches or amplifying bleed-through.
 
-    Uses morphological dilation + median blur to estimate the paper background,
-    then divides each channel by the background estimate.
+    Estimates the paper illumination field on an 8x-downsampled image using morphological
+    closing + wide Gaussian blur (so thin ink vanishes cleanly without circular ring artifacts),
+    then divides by the upsampled background and softly lifts paper white.
     """
-    kernel_size = max(15, (min(bgr.shape[:2]) // 30) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
+    h, w = bgr.shape[:2]
+    sw = max(64, w // 8)
+    sh = max(64, h // 8)
+    small = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
 
-    normalized_channels = []
-    for channel in cv2.split(bgr):
-        dilated = cv2.dilate(channel, kernel)
-        bg = cv2.medianBlur(dilated, 21)
-        bg_safe = np.where(bg == 0, 1, bg).astype(np.float32)
-        norm = np.clip((channel.astype(np.float32) / bg_safe) * 255.0, 0, 255).astype(np.uint8)
-        normalized_channels.append(norm)
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    bg_small = cv2.morphologyEx(small, cv2.MORPH_CLOSE, close_k)
+    sigma = max(5.0, min(sw, sh) / 10.0)
+    bg_small = cv2.GaussianBlur(bg_small, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
 
-    merged = cv2.merge(normalized_channels)
-    # Gentle contrast stretch on luminance so faint pen strokes remain crisp.
-    lab = cv2.cvtColor(merged, cv2.COLOR_BGR2LAB)
-    l_ch, a_ch, b_ch = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
-    l_enhanced = clahe.apply(l_ch)
-    return cv2.cvtColor(cv2.merge([l_enhanced, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    normalized = (bgr.astype(np.float32) / np.maximum(bg, 15.0)) * 245.0
+    normalized = np.clip(normalized, 0.0, 255.0)
+
+    # Gentle global paper-white lift (avoids local tile CLAHE blotches & back-page bleed-through).
+    gray_est = cv2.cvtColor(normalized.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+    paper_level = float(np.percentile(gray_est, 85))
+    if paper_level > 140.0:
+        lift = 250.0 / paper_level
+        normalized = np.clip(normalized * lift, 0.0, 255.0)
+
+    return normalized.astype(np.uint8)
 
 
 def suppress_ruled_lines(bgr: np.ndarray) -> np.ndarray:
-    """Attenuate thin horizontal notebook ruled lines without breaking ink strokes."""
+    """Gently attenuate thin horizontal notebook ruled lines without breaking ink strokes."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     inv = 255 - gray
 
-    # Detect long, thin horizontal lines spanning at least ~1/6 of page width.
-    line_len = max(35, bgr.shape[1] // 6)
+    line_len = max(45, bgr.shape[1] // 5)
     horiz_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (line_len, 1))
     detected_lines = cv2.morphologyEx(inv, cv2.MORPH_OPEN, horiz_kernel)
 
-    # Only erase pixels that belong to horizontal lines AND are thin vertically.
     vert_check = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5))
     thick_ink = cv2.morphologyEx(inv, cv2.MORPH_OPEN, vert_check)
     pure_lines = cv2.subtract(detected_lines, thick_ink)
 
-    mask = pure_lines > 25
+    mask = pure_lines > 30
+    if not np.any(mask):
+        return bgr
     out = bgr.copy()
-    out[mask] = (255, 255, 255)
+    soft_bg = cv2.medianBlur(bgr, 9)
+    out[mask] = soft_bg[mask]
     return out
 
 
 def resize_to_bounds(
     bgr: np.ndarray,
-    min_dim: int = 300,
-    max_dim: int = 1000,
+    min_dim: int = 384,
+    max_dim: int = 1024,
 ) -> np.ndarray:
     """Resize longest/shortest edge into [min_dim, max_dim] preserving aspect ratio."""
     h, w = bgr.shape[:2]
@@ -243,9 +286,9 @@ def preprocess_array(
     warp: bool = True,
     deskew: bool = True,
     denoise_shadows: bool = True,
-    remove_lines: bool = True,
-    min_dim: int = 300,
-    max_dim: int = 1000,
+    remove_lines: bool = False,
+    min_dim: int = 384,
+    max_dim: int = 1024,
     header_mask_ratio: float = 0.0,
 ) -> np.ndarray:
     """Run the full deterministic OpenCV cleanup pipeline and return a BGR array."""
@@ -302,9 +345,13 @@ def main() -> None:
     parser.add_argument("--no-warp", action="store_true", help="Disable 4-point page warp.")
     parser.add_argument("--no-deskew", action="store_true", help="Disable tilt deskewing.")
     parser.add_argument("--no-shadows", action="store_true", help="Disable shadow normalization.")
-    parser.add_argument("--no-lines", action="store_true", help="Disable ruled-line suppression.")
-    parser.add_argument("--min-dim", type=int, default=300, help="Minimum edge size in px.")
-    parser.add_argument("--max-dim", type=int, default=1000, help="Maximum edge size in px.")
+    parser.add_argument(
+        "--remove-lines",
+        action="store_true",
+        help="Enable gentle ruled-line attenuation (off by default for VLMs).",
+    )
+    parser.add_argument("--min-dim", type=int, default=384, help="Minimum edge size in px.")
+    parser.add_argument("--max-dim", type=int, default=1024, help="Maximum edge size in px.")
     parser.add_argument(
         "--mask-header",
         type=float,
@@ -319,7 +366,7 @@ def main() -> None:
         warp=not args.no_warp,
         deskew=not args.no_deskew,
         denoise_shadows=not args.no_shadows,
-        remove_lines=not args.no_lines,
+        remove_lines=args.remove_lines,
         min_dim=args.min_dim,
         max_dim=args.max_dim,
         header_mask_ratio=args.mask_header,
