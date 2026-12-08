@@ -14,10 +14,13 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -240,7 +243,7 @@ def validate_judge_output(
     }
 
 
-def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
+def load_hf_vlm_predictor(model_id: str, max_pixels: int = 896 * 896):
     """Load a Qwen-VL / Gemma Vision model cleanly on a single GPU without T4 compile stalls."""
     os.environ.setdefault("UNSLOTH_COMPILE_DISABLE", "1")
     os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
@@ -298,7 +301,8 @@ def load_hf_vlm_predictor(model_id: str, max_pixels: int = 1024 * 1024):
                 max_new_tokens=512,
                 do_sample=False,
                 use_cache=True,
-                repetition_penalty=1.05,
+                repetition_penalty=1.08,
+                no_repeat_ngram_size=8,
             )
         trimmed = generated[:, inputs["input_ids"].shape[1] :]
         return processor.batch_decode(trimmed, skip_special_tokens=True)[0].strip()
@@ -484,6 +488,204 @@ def run_eval_pass(
     return {"summary": summary, "samples": per_sample}
 
 
+def _run_worker_shard(
+    manifest_path: str,
+    out_path: str,
+    model_id: str,
+    max_pixels: int,
+    gpu_label: str,
+) -> None:
+    """Execute an evaluation shard on a single isolated GPU process."""
+    import jiwer
+    import torch
+
+    tasks = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    predict_fn = load_hf_vlm_predictor(model_id, max_pixels=max_pixels)
+
+    results: list[dict[str, Any]] = []
+    total = len(tasks)
+    for pos, task in enumerate(tasks, start=1):
+        t0 = time.perf_counter()
+        with Image.open(task["image_path"]) as im:
+            img = im.convert("RGB")
+        pred = predict_fn(img)
+        gt = task["text"].strip()
+        cer_val = round(float(jiwer.cer(gt, pred)), 4)
+        wer_val = round(float(jiwer.wer(gt, pred)), 4)
+        elapsed = time.perf_counter() - t0
+        print(
+            f"[GPU {gpu_label} | {pos}/{total}] ({task['pass_name']}) {task['filename']} "
+            f"| CER={cer_val:.4f} | WER={wer_val:.4f} ({elapsed:.1f}s)",
+            flush=True,
+        )
+        results.append(
+            {
+                "idx": task["idx"],
+                "pass_name": task["pass_name"],
+                "filename": task["filename"],
+                "ground_truth": gt,
+                "prediction": pred,
+                "cer": cer_val,
+                "wer": wer_val,
+            }
+        )
+        if torch.cuda.is_available() and pos % 25 == 0:
+            torch.cuda.empty_cache()
+
+    Path(out_path).write_text(json.dumps(results), encoding="utf-8")
+
+
+def _prepare_task_image(
+    idx: int,
+    sample: dict[str, Any],
+    out_dir: Path,
+    *,
+    include_raw: bool,
+    include_clean: bool,
+    remove_lines: bool,
+) -> list[dict[str, Any]]:
+    """Save raw/preprocessed images to temp PNGs (CPU-parallelizable)."""
+    created: list[dict[str, Any]] = []
+    raw_img = sample["image"]
+    if include_raw:
+        raw_path = out_dir / f"raw_{idx}.png"
+        raw_img.save(raw_path, format="PNG")
+        created.append(
+            {
+                "idx": idx,
+                "pass_name": "raw",
+                "image_path": str(raw_path),
+                "text": sample["text"],
+                "filename": sample["filename"],
+            }
+        )
+    if include_clean:
+        clean_img = preprocess_image(raw_img, remove_lines=remove_lines)
+        clean_path = out_dir / f"clean_{idx}.png"
+        clean_img.save(clean_path, format="PNG")
+        created.append(
+            {
+                "idx": idx,
+                "pass_name": "preprocessed",
+                "image_path": str(clean_path),
+                "text": sample["text"],
+                "filename": sample["filename"],
+            }
+        )
+    return created
+
+
+def run_parallel_hf_eval(
+    samples: list[dict[str, Any]],
+    *,
+    model_id: str,
+    num_gpus: int,
+    max_pixels: int,
+    include_raw: bool,
+    include_clean: bool,
+    remove_lines: bool,
+    judge: GeminiClientWrapper | None = None,
+    rubric: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Run multi-GPU data-parallel OCR inference across all available GPUs."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp = Path(tmp_dir)
+        img_dir = tmp / "images"
+        img_dir.mkdir(parents=True, exist_ok=True)
+
+        print(
+            f"Preparing {len(samples)} page(s) with OpenCV across CPU threads for {num_gpus} GPUs...",
+            flush=True,
+        )
+        all_tasks: list[dict[str, Any]] = []
+        max_workers = min(8, os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [
+                pool.submit(
+                    _prepare_task_image,
+                    idx,
+                    s,
+                    img_dir,
+                    include_raw=include_raw,
+                    include_clean=include_clean,
+                    remove_lines=remove_lines,
+                )
+                for idx, s in enumerate(samples)
+            ]
+            for fut in futures:
+                all_tasks.extend(fut.result())
+
+        procs: list[tuple[int, subprocess.Popen, Path]] = []
+        for gpu_id in range(num_gpus):
+            shard = all_tasks[gpu_id::num_gpus]
+            if not shard:
+                continue
+            manifest = tmp / f"manifest_{gpu_id}.json"
+            out_file = tmp / f"out_{gpu_id}.json"
+            manifest.write_text(json.dumps(shard), encoding="utf-8")
+
+            env = os.environ.copy()
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+            env["UNSLOTH_COMPILE_DISABLE"] = "1"
+            env["TORCHINDUCTOR_DISABLE"] = "1"
+            cmd = [
+                sys.executable,
+                str(Path(__file__).resolve()),
+                "--_worker-manifest",
+                str(manifest),
+                "--_worker-out",
+                str(out_file),
+                "--_worker-gpu-label",
+                str(gpu_id),
+                "--model-id",
+                model_id,
+                "--max-pixels",
+                str(max_pixels),
+            ]
+            proc = subprocess.Popen(cmd, env=env)
+            procs.append((gpu_id, proc, out_file))
+
+        merged: list[dict[str, Any]] = []
+        for gpu_id, proc, out_file in procs:
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"GPU {gpu_id} worker failed with exit code {rc}")
+            merged.extend(json.loads(out_file.read_text(encoding="utf-8")))
+
+    by_pass: dict[str, list[dict[str, Any]]] = {}
+    for item in merged:
+        by_pass.setdefault(item["pass_name"], []).append(item)
+
+    output: dict[str, dict[str, Any]] = {}
+    for pass_name, items in by_pass.items():
+        items.sort(key=lambda r: r["idx"])
+        refs = [r["ground_truth"] for r in items]
+        hyps = [r["prediction"] for r in items]
+        clean_rows: list[dict[str, Any]] = []
+        for r in items:
+            row = {
+                "filename": r["filename"],
+                "ground_truth": r["ground_truth"],
+                "prediction": r["prediction"],
+                "cer": r["cer"],
+                "wer": r["wer"],
+            }
+            if judge is not None and rubric is not None and pass_name != "raw":
+                raw_judge = judge.judge_answer(
+                    extracted_text=row["prediction"],
+                    ground_truth=row["ground_truth"],
+                    rubric=rubric,
+                )
+                row["judge"] = validate_judge_output(
+                    raw_judge,
+                    extracted_text=row["prediction"],
+                    max_marks=float(rubric["max_marks"]),
+                )
+            clean_rows.append(row)
+        output[pass_name] = {"summary": compute_ocr_metrics(refs, hyps), "samples": clean_rows}
+    return output
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Evaluate Qwen/Gemma VLM OCR + Gemini AI Judge.")
     parser.add_argument(
@@ -536,7 +738,32 @@ def main() -> None:
         default=10,
         help="Save partial checkpoint every N pages when --output-json is set.",
     )
+    parser.add_argument(
+        "--num-gpus",
+        type=int,
+        default=0,
+        help="Number of GPUs for data-parallel eval (0 = auto-use all available GPUs).",
+    )
+    parser.add_argument(
+        "--max-pixels",
+        type=int,
+        default=896 * 896,
+        help="Max image pixel budget per page for VLM speed/memory (default: 896*896).",
+    )
+    parser.add_argument("--_worker-manifest", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_worker-out", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--_worker-gpu-label", default="0", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args._worker_manifest:
+        _run_worker_shard(
+            args._worker_manifest,
+            args._worker_out,
+            resolve_hub_repo_id(args.model_id),
+            args.max_pixels,
+            args._worker_gpu_label,
+        )
+        return
 
     samples = load_test_samples(
         args.dataset_id,
@@ -556,60 +783,105 @@ def main() -> None:
 
     judge = GeminiClientWrapper(model_name=args.gemini_model) if args.run_judge else None
     resolved_model_id = args.gemini_model
-    if args.ocr_backend == "gemini":
-        gemini_ocr = GeminiClientWrapper(model_name=args.gemini_model)
-        predict_fn = gemini_ocr.transcribe
-    else:
+    available_gpus = 0
+    if args.ocr_backend == "hf":
+        import torch
+
         resolved_model_id = resolve_hub_repo_id(args.model_id)
-        predict_fn = load_hf_vlm_predictor(resolved_model_id)
+        detected_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        available_gpus = min(detected_gpus, args.num_gpus) if args.num_gpus > 0 else detected_gpus
 
     ckpt_path = Path(args.output_json).with_suffix(".partial.json") if args.output_json else None
     report: dict[str, Any] = {}
-    if args.compare_preprocess:
-        raw_res = run_eval_pass(
+
+    if args.ocr_backend == "hf" and available_gpus > 1 and len(samples) > 1:
+        # Warm cache once on parent before spawning workers so workers don't race downloads.
+        from huggingface_hub import snapshot_download
+
+        if not Path(resolved_model_id).exists():
+            snapshot_download(resolved_model_id)
+
+        pass_results = run_parallel_hf_eval(
             samples,
-            predict_fn,
-            use_preprocess=False,
-            checkpoint_path=ckpt_path,
-            checkpoint_every=args.checkpoint_every,
-        )
-        clean_res = run_eval_pass(
-            samples,
-            predict_fn,
-            use_preprocess=True,
+            model_id=resolved_model_id,
+            num_gpus=available_gpus,
+            max_pixels=args.max_pixels,
+            include_raw=args.compare_preprocess or not args.preprocess,
+            include_clean=args.compare_preprocess or args.preprocess,
             remove_lines=args.remove_lines,
             judge=judge,
             rubric=rubric,
-            checkpoint_path=ckpt_path,
-            checkpoint_every=args.checkpoint_every,
         )
-        cer_delta = round(raw_res["summary"]["cer"] - clean_res["summary"]["cer"], 4)
-        report = {
-            "raw": raw_res,
-            "preprocessed": clean_res,
-            "cer_improvement": cer_delta,
-        }
-        print(f"Raw CER:          {raw_res['summary']['cer']:.4f} (WER: {raw_res['summary']['wer']:.4f})")
-        print(
-            f"Preprocessed CER: {clean_res['summary']['cer']:.4f} "
-            f"(WER: {clean_res['summary']['wer']:.4f}) | Delta: {cer_delta:+.4f}"
-        )
+        if args.compare_preprocess:
+            raw_res = pass_results["raw"]
+            clean_res = pass_results["preprocessed"]
+            cer_delta = round(raw_res["summary"]["cer"] - clean_res["summary"]["cer"], 4)
+            report = {"raw": raw_res, "preprocessed": clean_res, "cer_improvement": cer_delta}
+            print(f"Raw CER:          {raw_res['summary']['cer']:.4f} (WER: {raw_res['summary']['wer']:.4f})")
+            print(
+                f"Preprocessed CER: {clean_res['summary']['cer']:.4f} "
+                f"(WER: {clean_res['summary']['wer']:.4f}) | Delta: {cer_delta:+.4f}"
+            )
+        else:
+            key = "preprocessed" if args.preprocess else "raw"
+            res = pass_results[key]
+            report = {"eval": res}
+            print(
+                f"CER: {res['summary']['cer']:.4f} | WER: {res['summary']['wer']:.4f} "
+                f"(n={len(samples)}, gpus={available_gpus}, preprocess={args.preprocess})"
+            )
     else:
-        res = run_eval_pass(
-            samples,
-            predict_fn,
-            use_preprocess=args.preprocess,
-            remove_lines=args.remove_lines,
-            judge=judge,
-            rubric=rubric,
-            checkpoint_path=ckpt_path,
-            checkpoint_every=args.checkpoint_every,
-        )
-        report = {"eval": res}
-        print(
-            f"CER: {res['summary']['cer']:.4f} | WER: {res['summary']['wer']:.4f} "
-            f"(n={len(samples)}, preprocess={args.preprocess})"
-        )
+        if args.ocr_backend == "gemini":
+            gemini_ocr = GeminiClientWrapper(model_name=args.gemini_model)
+            predict_fn = gemini_ocr.transcribe
+        else:
+            predict_fn = load_hf_vlm_predictor(resolved_model_id, max_pixels=args.max_pixels)
+
+        if args.compare_preprocess:
+            raw_res = run_eval_pass(
+                samples,
+                predict_fn,
+                use_preprocess=False,
+                checkpoint_path=ckpt_path,
+                checkpoint_every=args.checkpoint_every,
+            )
+            clean_res = run_eval_pass(
+                samples,
+                predict_fn,
+                use_preprocess=True,
+                remove_lines=args.remove_lines,
+                judge=judge,
+                rubric=rubric,
+                checkpoint_path=ckpt_path,
+                checkpoint_every=args.checkpoint_every,
+            )
+            cer_delta = round(raw_res["summary"]["cer"] - clean_res["summary"]["cer"], 4)
+            report = {
+                "raw": raw_res,
+                "preprocessed": clean_res,
+                "cer_improvement": cer_delta,
+            }
+            print(f"Raw CER:          {raw_res['summary']['cer']:.4f} (WER: {raw_res['summary']['wer']:.4f})")
+            print(
+                f"Preprocessed CER: {clean_res['summary']['cer']:.4f} "
+                f"(WER: {clean_res['summary']['wer']:.4f}) | Delta: {cer_delta:+.4f}"
+            )
+        else:
+            res = run_eval_pass(
+                samples,
+                predict_fn,
+                use_preprocess=args.preprocess,
+                remove_lines=args.remove_lines,
+                judge=judge,
+                rubric=rubric,
+                checkpoint_path=ckpt_path,
+                checkpoint_every=args.checkpoint_every,
+            )
+            report = {"eval": res}
+            print(
+                f"CER: {res['summary']['cer']:.4f} | WER: {res['summary']['wer']:.4f} "
+                f"(n={len(samples)}, preprocess={args.preprocess})"
+            )
 
     if ckpt_path is not None and ckpt_path.exists():
         ckpt_path.unlink()

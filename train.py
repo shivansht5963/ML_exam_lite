@@ -20,6 +20,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import json
 import os
@@ -192,19 +193,35 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
     os.environ.setdefault("TORCHINDUCTOR_DISABLE", "1")
     import torch
 
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_main = local_rank == 0
+
     train_ds, val_ds = load_training_splits(
         args.dataset_id,
         image_col=args.image_col,
         text_col=args.text_col,
         max_samples=args.max_samples,
     )
-    train_conv = [
-        _format_vlm_sample(
-            row, image_col=args.image_col, text_col=args.text_col, use_preprocess=args.preprocess
+    rows_list = list(train_ds)
+    max_workers = min(8, os.cpu_count() or 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        train_conv = list(
+            pool.map(
+                lambda row: _format_vlm_sample(
+                    row,
+                    image_col=args.image_col,
+                    text_col=args.text_col,
+                    use_preprocess=args.preprocess,
+                ),
+                rows_list,
+            )
         )
-        for row in train_ds
-    ]
-    print(f"Prepared {len(train_conv)} training pages (held-out val: {len(val_ds)})")
+    if is_main:
+        print(
+            f"Prepared {len(train_conv)} training pages (held-out val: {len(val_ds)}) "
+            f"across {world_size} GPU process(es)"
+        )
 
     try:
         from trl import SFTConfig, SFTTrainer
@@ -247,6 +264,8 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
             dataset_text_field="",
             dataset_kwargs={"skip_prepare_dataset": True},
             max_seq_length=2048,
+            dataloader_drop_last=(world_size > 1),
+            ddp_find_unused_parameters=False,
             report_to="none",
         )
         trainer = SFTTrainer(
@@ -278,7 +297,7 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         base_model = AutoModelForImageTextToText.from_pretrained(
             args.base_model,
             quantization_config=bnb_config,
-            device_map="auto",
+            device_map={"": local_rank} if torch.cuda.is_available() else None,
         )
         lora_cfg = LoraConfig(
             r=args.lora_r,
@@ -320,15 +339,16 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         )
         trainer.train()
 
-    model.save_pretrained(args.output_dir)
-    tokenizer.save_pretrained(args.output_dir)
-    print(f"Saved fine-tuned VLM adapter locally to {args.output_dir}")
+    if is_main:
+        model.save_pretrained(args.output_dir)
+        tokenizer.save_pretrained(args.output_dir)
+        print(f"Saved fine-tuned VLM adapter locally to {args.output_dir}")
 
-    if not args.no_push:
-        target_repo = resolve_hub_repo_id(args.hub_model_id)
-        model.push_to_hub(target_repo, private=not args.public_model)
-        tokenizer.push_to_hub(target_repo, private=not args.public_model)
-        print(f"Pushed model & processor to Hugging Face Hub: {target_repo}")
+        if not args.no_push:
+            target_repo = resolve_hub_repo_id(args.hub_model_id)
+            model.push_to_hub(target_repo, private=not args.public_model)
+            tokenizer.push_to_hub(target_repo, private=not args.public_model)
+            print(f"Pushed model & processor to Hugging Face Hub: {target_repo}")
 
 
 def resolve_hub_repo_id(repo_id: str) -> str:

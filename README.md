@@ -36,7 +36,7 @@ ML_exam_lite/
 3. Whenever a new dataset or base VLM arrives, **only change `DATASET_ID` or `BASE_MODEL` in Cell 4**:
 
 ```python
-MODE = "eval_baseline"  # "eval_baseline" | "eval_preprocess_only" | "train" | "eval_finetuned"
+MODE = "eval_preprocess_only"  # "eval_preprocess_only" (1-pass fast, all GPUs) | "eval_baseline" | "train" | "eval_finetuned"
 DATASET_ID = "radhakrishnadeshpande/gnhk-pagelevel"
 BASE_MODEL = "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit"  # or "unsloth/gemma-3-4b-it-bnb-4bit"
 HUB_MODEL_ID = "exam-ocr-v0"
