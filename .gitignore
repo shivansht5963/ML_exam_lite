@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.partial.json
+checkpoints/
+_kaggle_lake/
+.lake_cache/
+eval_report*.json
+.env

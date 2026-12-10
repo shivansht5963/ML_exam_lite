@@ -56,8 +56,36 @@ def load_test_samples(
     max_samples: int = 0,
     image_col: str = "image",
     text_col: str = "text",
+    *,
+    eval_all: bool = False,
+    stage_b_truth: bool = False,
+    test_ratio: float = 0.15,
+    val_ratio: float = 0.0,
+    seed: int = 42,
+    strategy: str = "group_hash",
+    source_filter: str | None = None,
+    granularity_filter: str | None = None,
+    commercial_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Load (image, text, filename) samples from a local/Kaggle dir or HF Dataset."""
+    """Load (image, text, filename) samples from a Data Lake, local dir, or HF Dataset."""
+    from data_lake.loader import is_data_lake_target, load_lake_eval_samples
+
+    if is_data_lake_target(dataset_id):
+        return load_lake_eval_samples(
+            dataset_id,
+            split=split,
+            eval_all=eval_all,
+            stage_b_truth=stage_b_truth,
+            test_ratio=test_ratio,
+            val_ratio=val_ratio,
+            seed=seed,
+            strategy=strategy,
+            source_filter=source_filter,
+            granularity_filter=granularity_filter,
+            commercial_only=commercial_only,
+            max_samples=max_samples,
+        )
+
     local_dir = Path(dataset_id)
     samples: list[dict[str, Any]] = []
 
@@ -295,7 +323,7 @@ def load_hf_vlm_predictor(model_id: str, max_pixels: int = 896 * 896):
             return_tensors="pt",
         )
         inputs = {k: v.to(model.device) for k, v in inputs.items()}
-        with torch.no_grad():
+        with torch.inference_mode():
             generated = model.generate(
                 **inputs,
                 max_new_tokens=512,
@@ -358,15 +386,18 @@ def upload_report_to_hub(
             )
     else:
         for row in report.get("eval", {}).get("samples", []):
-            rows.append(
-                {
-                    "filename": row["filename"],
-                    "cer": row["cer"],
-                    "wer": row["wer"],
-                    "ground_truth": row["ground_truth"],
-                    "prediction": row["prediction"],
-                }
-            )
+            item = {
+                "filename": row["filename"],
+                "cer": row["cer"],
+                "wer": row["wer"],
+                "ground_truth": row["ground_truth"],
+                "prediction": row["prediction"],
+            }
+            if row.get("sample_id"):
+                item["sample_id"] = row["sample_id"]
+            if row.get("source_dataset"):
+                item["source_dataset"] = row["source_dataset"]
+            rows.append(item)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
@@ -443,10 +474,11 @@ def run_eval_pass(
 
     for idx, sample in enumerate(samples, start=1):
         t0 = time.perf_counter()
+        raw_img = sample["image"] if sample.get("image") is not None else Image.open(sample["image_path"]).convert("RGB")
         img = (
-            preprocess_image(sample["image"], remove_lines=remove_lines)
+            preprocess_image(raw_img, remove_lines=remove_lines)
             if use_preprocess
-            else sample["image"]
+            else raw_img
         )
         pred = predict_fn(img)
         gt = sample["text"].strip()
@@ -468,12 +500,17 @@ def run_eval_pass(
             "cer": cer_val,
             "wer": wer_val,
         }
-        if judge is not None and rubric is not None:
+        if sample.get("sample_id"):
+            entry["sample_id"] = sample["sample_id"]
+        if sample.get("source_dataset"):
+            entry["source_dataset"] = sample["source_dataset"]
+        sample_rubric = sample.get("rubric") or rubric
+        if judge is not None and sample_rubric is not None:
             raw_judge = judge.judge_answer(
-                extracted_text=pred, ground_truth=gt, rubric=rubric
+                extracted_text=pred, ground_truth=gt, rubric=sample_rubric
             )
             entry["judge"] = validate_judge_output(
-                raw_judge, extracted_text=pred, max_marks=float(rubric["max_marks"])
+                raw_judge, extracted_text=pred, max_marks=float(sample_rubric["max_marks"])
             )
         per_sample.append(entry)
 
@@ -504,35 +541,41 @@ def _run_worker_shard(
 
     results: list[dict[str, Any]] = []
     total = len(tasks)
-    for pos, task in enumerate(tasks, start=1):
-        t0 = time.perf_counter()
-        with Image.open(task["image_path"]) as im:
-            img = im.convert("RGB")
-        pred = predict_fn(img)
-        gt = task["text"].strip()
-        cer_val = round(float(jiwer.cer(gt, pred)), 4)
-        wer_val = round(float(jiwer.wer(gt, pred)), 4)
-        elapsed = time.perf_counter() - t0
-        print(
-            f"[GPU {gpu_label} | {pos}/{total}] ({task['pass_name']}) {task['filename']} "
-            f"| CER={cer_val:.4f} | WER={wer_val:.4f} ({elapsed:.1f}s)",
-            flush=True,
-        )
-        results.append(
-            {
+    t_start = time.perf_counter()
+    with Path(out_path).open("w", encoding="utf-8") as out_f:
+        for pos, task in enumerate(tasks, start=1):
+            t0 = time.perf_counter()
+            with Image.open(task["image_path"]) as im:
+                img = im.convert("RGB")
+            pred = predict_fn(img)
+            gt = task["text"].strip()
+            cer_val = round(float(jiwer.cer(gt, pred)), 4)
+            wer_val = round(float(jiwer.wer(gt, pred)), 4)
+            elapsed = time.perf_counter() - t0
+            avg_sec = (time.perf_counter() - t_start) / pos
+            eta_min = ((total - pos) * avg_sec) / 60.0
+            print(
+                f"[GPU {gpu_label} | {pos}/{total}] ({task['pass_name']}) {task['filename']} "
+                f"| CER={cer_val:.4f} | WER={wer_val:.4f} ({elapsed:.1f}s, ETA={eta_min:.1f}m)",
+                flush=True,
+            )
+            rec = {
                 "idx": task["idx"],
                 "pass_name": task["pass_name"],
                 "filename": task["filename"],
+                "sample_id": task.get("sample_id", ""),
+                "source_dataset": task.get("source_dataset", ""),
                 "ground_truth": gt,
                 "prediction": pred,
                 "cer": cer_val,
                 "wer": wer_val,
             }
-        )
-        if torch.cuda.is_available() and pos % 25 == 0:
-            torch.cuda.empty_cache()
-
-    Path(out_path).write_text(json.dumps(results), encoding="utf-8")
+            results.append(rec)
+            out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            if pos % 10 == 0 or pos == total:
+                out_f.flush()
+            if torch.cuda.is_available() and pos % 25 == 0:
+                torch.cuda.empty_cache()
 
 
 def _prepare_task_image(
@@ -544,12 +587,19 @@ def _prepare_task_image(
     include_clean: bool,
     remove_lines: bool,
 ) -> list[dict[str, Any]]:
-    """Save raw/preprocessed images to temp PNGs (CPU-parallelizable)."""
+    """Save raw/preprocessed images to temp fast-PNGs (CPU-parallelizable)."""
     created: list[dict[str, Any]] = []
-    raw_img = sample["image"]
+    existing_path = sample.get("image_path")
+    raw_img = sample["image"] if sample.get("image") is not None else None
+
     if include_raw:
-        raw_path = out_dir / f"raw_{idx}.png"
-        raw_img.save(raw_path, format="PNG")
+        if existing_path and Path(existing_path).exists():
+            raw_path = Path(existing_path)
+        else:
+            if raw_img is None:
+                raw_img = Image.open(existing_path).convert("RGB")
+            raw_path = out_dir / f"raw_{idx}.png"
+            raw_img.save(raw_path, format="PNG", compress_level=1)
         created.append(
             {
                 "idx": idx,
@@ -557,12 +607,17 @@ def _prepare_task_image(
                 "image_path": str(raw_path),
                 "text": sample["text"],
                 "filename": sample["filename"],
+                "sample_id": sample.get("sample_id", ""),
+                "source_dataset": sample.get("source_dataset", ""),
             }
         )
     if include_clean:
+        if raw_img is None:
+            with Image.open(existing_path) as im:
+                raw_img = im.convert("RGB")
         clean_img = preprocess_image(raw_img, remove_lines=remove_lines)
         clean_path = out_dir / f"clean_{idx}.png"
-        clean_img.save(clean_path, format="PNG")
+        clean_img.save(clean_path, format="PNG", compress_level=1)
         created.append(
             {
                 "idx": idx,
@@ -570,6 +625,8 @@ def _prepare_task_image(
                 "image_path": str(clean_path),
                 "text": sample["text"],
                 "filename": sample["filename"],
+                "sample_id": sample.get("sample_id", ""),
+                "source_dataset": sample.get("source_dataset", ""),
             }
         )
     return created
@@ -593,12 +650,16 @@ def run_parallel_hf_eval(
         img_dir = tmp / "images"
         img_dir.mkdir(parents=True, exist_ok=True)
 
+        import cv2
+
+        # Prevent OpenCV internal threads from oversubscribing across ThreadPoolExecutor workers
+        cv2.setNumThreads(1)
+        max_workers = max(1, os.cpu_count() or 4)
         print(
-            f"Preparing {len(samples)} page(s) with OpenCV across CPU threads for {num_gpus} GPUs...",
+            f"Preparing {len(samples)} page(s) with OpenCV across {max_workers} CPU worker(s) for {num_gpus} GPUs...",
             flush=True,
         )
         all_tasks: list[dict[str, Any]] = []
-        max_workers = min(8, os.cpu_count() or 4)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = [
                 pool.submit(
@@ -621,7 +682,7 @@ def run_parallel_hf_eval(
             if not shard:
                 continue
             manifest = tmp / f"manifest_{gpu_id}.json"
-            out_file = tmp / f"out_{gpu_id}.json"
+            out_file = tmp / f"out_{gpu_id}.jsonl"
             manifest.write_text(json.dumps(shard), encoding="utf-8")
 
             env = os.environ.copy()
@@ -650,7 +711,9 @@ def run_parallel_hf_eval(
             rc = proc.wait()
             if rc != 0:
                 raise RuntimeError(f"GPU {gpu_id} worker failed with exit code {rc}")
-            merged.extend(json.loads(out_file.read_text(encoding="utf-8")))
+            for line in out_file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    merged.append(json.loads(line))
 
     by_pass: dict[str, list[dict[str, Any]]] = {}
     for item in merged:
@@ -663,23 +726,29 @@ def run_parallel_hf_eval(
         hyps = [r["prediction"] for r in items]
         clean_rows: list[dict[str, Any]] = []
         for r in items:
-            row = {
+            row: dict[str, Any] = {
                 "filename": r["filename"],
                 "ground_truth": r["ground_truth"],
                 "prediction": r["prediction"],
                 "cer": r["cer"],
                 "wer": r["wer"],
             }
-            if judge is not None and rubric is not None and pass_name != "raw":
+            if r.get("sample_id"):
+                row["sample_id"] = r["sample_id"]
+            if r.get("source_dataset"):
+                row["source_dataset"] = r["source_dataset"]
+            sample_rubric = samples[r["idx"]].get("rubric") if r["idx"] < len(samples) else None
+            chosen_rubric = sample_rubric or rubric
+            if judge is not None and chosen_rubric is not None and pass_name != "raw":
                 raw_judge = judge.judge_answer(
                     extracted_text=row["prediction"],
                     ground_truth=row["ground_truth"],
-                    rubric=rubric,
+                    rubric=chosen_rubric,
                 )
                 row["judge"] = validate_judge_output(
                     raw_judge,
                     extracted_text=row["prediction"],
-                    max_marks=float(rubric["max_marks"]),
+                    max_marks=float(chosen_rubric["max_marks"]),
                 )
             clean_rows.append(row)
         output[pass_name] = {"summary": compute_ocr_metrics(refs, hyps), "samples": clean_rows}
@@ -697,6 +766,27 @@ def main() -> None:
     parser.add_argument("--image-col", default="image", help="Image column name.")
     parser.add_argument("--text-col", default="text", help="Ground truth text column name.")
     parser.add_argument("--max-samples", type=int, default=0, help="Limit samples (0 = all).")
+    parser.add_argument(
+        "--eval-all",
+        action="store_true",
+        help="Stage A: evaluate across ALL unsplit Data Lake samples before fine-tuning.",
+    )
+    parser.add_argument(
+        "--stage-b-truth",
+        action="store_true",
+        help="Stage B: evaluate against isolated grading/grading_truth.parquet.",
+    )
+    parser.add_argument("--test-ratio", type=float, default=0.15, help="Code-level test ratio for Data Lake.")
+    parser.add_argument("--split-seed", type=int, default=42, help="Deterministic seed matching train.py.")
+    parser.add_argument(
+        "--split-strategy",
+        choices=["group_hash", "stratified_source", "upstream"],
+        default="group_hash",
+        help="Code-level split strategy for Data Lake.",
+    )
+    parser.add_argument("--source-filter", default=None, help="Filter Data Lake to one source_dataset.")
+    parser.add_argument("--granularity", default=None, help="Filter Data Lake granularity.")
+    parser.add_argument("--commercial-only", action="store_true", help="Filter Data Lake to commercial_ok=True rows.")
     parser.add_argument(
         "--ocr-backend",
         choices=["hf", "gemini"],
@@ -771,6 +861,14 @@ def main() -> None:
         max_samples=args.max_samples,
         image_col=args.image_col,
         text_col=args.text_col,
+        eval_all=args.eval_all,
+        stage_b_truth=args.stage_b_truth,
+        test_ratio=args.test_ratio,
+        seed=args.split_seed,
+        strategy=args.split_strategy,
+        source_filter=args.source_filter,
+        granularity_filter=args.granularity,
+        commercial_only=args.commercial_only,
     )
     if not samples:
         raise ValueError("No test samples found to evaluate.")
@@ -885,6 +983,20 @@ def main() -> None:
 
     if ckpt_path is not None and ckpt_path.exists():
         ckpt_path.unlink()
+
+    from data_lake.loader import compute_per_source_breakdown
+
+    for block_key in ("eval", "preprocessed", "raw"):
+        if block_key in report and isinstance(report[block_key], dict):
+            breakdown = compute_per_source_breakdown(report[block_key].get("samples") or [])
+            if breakdown:
+                report[block_key]["source_breakdown"] = breakdown
+                print(f"\nPer-source breakdown ({block_key}):")
+                for src, stats in breakdown.items():
+                    print(
+                        f"  - {src}: n={stats['num_samples']} | "
+                        f"mean_cer={stats['mean_cer']:.4f} | mean_wer={stats['mean_wer']:.4f}"
+                    )
 
     if args.output_json:
         Path(args.output_json).write_text(json.dumps(report, indent=2), encoding="utf-8")

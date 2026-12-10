@@ -16,6 +16,7 @@ ML_exam_lite/
 ├── train.py            # 4-bit QLoRA VLM training (Qwen3-VL / Gemma 3 via Unsloth) + push_to_hub()
 ├── evaluate.py         # Full-page VLM baseline/eval (CER/WER) + Gemini AI Judge rubric check
 ├── run_kaggle.ipynb    # 4-cell launcher (change dataset/model in Kaggle Cell 4 without editing code)
+├── data_lake/          # Kaggle-first English page/paragraph Data Lake ETL, schemas & code splitter
 ├── requirements.txt    # Core Python dependencies
 └── README.md           # Team setup & runbook
 ```
@@ -58,6 +59,14 @@ python train.py --preprocess --dataset-id radhakrishnadeshpande/gnhk-pagelevel -
 
 # 4) Auto-upload a local or Kaggle folder (/kaggle/input/my-pages) as a private HF Dataset
 python train.py --upload-dataset /kaggle/input/my-pages --dataset-id your-hf-username/exam-ocr-data
+
+# 5) Build unified unsplit English page/paragraph Data Lake and publish to Kaggle Private Dataset (200 GB free)
+python -m data_lake.build_lake --output-dir ./_kaggle_lake --max-total-samples 5000 --kaggle-slug your-kaggle-user/exam-ocr-datalake --publish-kaggle
+
+# 6) Stage A base evaluation across the mounted Kaggle Data Lake -> backfill baseline CER -> train -> eval
+python evaluate.py --dataset-id /kaggle/input/exam-ocr-datalake --eval-all --preprocess --output-json eval_lake_base.json
+python -m data_lake.build_lake --output-dir ./_kaggle_lake --sync-eval-json eval_lake_base.json
+python train.py --preprocess --dataset-id /kaggle/input/exam-ocr-datalake --split-seed 42 --test-ratio 0.15 --hub-model-id your-hf-username/exam-ocr-v1
 ```
 
 ## Load Your Trained Model Anywhere (1 Line)

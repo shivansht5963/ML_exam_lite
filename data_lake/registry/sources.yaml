@@ -1,0 +1,326 @@
+# Master Verified Handwriting Dataset Registry (English-Only Page & Paragraph Data Lake)
+# Verified against live Hugging Face, Kaggle, and GitHub repositories.
+
+version: "1.0.0"
+
+sources:
+  # =========================================================================
+  # ACTIVE ENGLISH PAGE & PARAGRAPH SOURCES (Target Pool: 1k - 5k Clean Rows)
+  # =========================================================================
+  - id: gnhk_pagelevel
+    source_dataset: radhakrishnadeshpande/gnhk-pagelevel
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/radhakrishnadeshpande/gnhk-pagelevel
+    adapter: hf_parquet
+    enabled: true
+    requires_hf_auth: false
+    granularity: page
+    language: en
+    script: Latin
+    domain: notes
+    subject: general
+    transcription_style: diplomatic
+    license: cc-by-4.0
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier1_gold
+    expected_count: 687
+    max_samples: 0
+    adapter_kwargs:
+      splits: ["train", "test"]
+      image_col: image
+      text_col: text
+      filename_col: filename
+      annotations_col: annotations
+      writer_prefix_regex: "^(eng_[A-Z]{2})_"
+
+  - id: iam_pagelevel
+    source_dataset: radhakrishnadeshpande/iam-pagelevel
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/radhakrishnadeshpande/iam-pagelevel
+    adapter: hf_parquet
+    enabled: true
+    requires_hf_auth: false
+    granularity: paragraph
+    language: en
+    script: Latin
+    domain: forms
+    subject: general
+    transcription_style: normalized
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier1_gold
+    expected_count: 1539
+    max_samples: 0
+    adapter_kwargs:
+      splits: ["train"]
+      image_col: image
+      text_col: text
+
+  - id: school_notebooks_en
+    source_dataset: ai-forever/school_notebooks_EN
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/ai-forever/school_notebooks_EN
+    adapter: coco_notebook
+    enabled: true
+    requires_hf_auth: false
+    granularity: page
+    language: en
+    script: Latin
+    domain: school_notebook
+    subject: general
+    transcription_style: diplomatic
+    license: mit
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier1_gold
+    expected_count: 90
+    max_samples: 0
+    adapter_kwargs:
+      annotation_files:
+        train: annotations_train.json
+        validation: annotations_val.json
+        test: annotations_test.json
+      images_zip: images.zip
+      text_category_ids: [0, 1, 2]
+
+  - id: gopika_answer_scripts
+    source_dataset: gopika13/answer_scripts
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/gopika13/answer_scripts
+    adapter: hf_answer_scripts
+    enabled: true
+    requires_hf_auth: false
+    granularity: page
+    language: en
+    script: Latin
+    domain: exam_answer
+    subject: computer_science
+    transcription_style: normalized
+    license: unknown
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+    expected_count: 101
+    max_samples: 0
+    adapter_kwargs:
+      parquet_file: handwritten_code_dataset.parquet
+      json_file: dataset.json
+      image_col: image
+      text_col: code
+
+  - id: junaid_gcse_exams
+    source_dataset: JunaidMB/handwriting-ocr-images-dataset
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/JunaidMB/handwriting-ocr-images-dataset
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "Gated HF repo (requires manual approval); re-enable or pass --sources junaid_gcse_exams once approved."
+    requires_hf_auth: true
+    granularity: paragraph
+    language: en
+    script: Latin
+    domain: exam_answer
+    subject: history_and_cs
+    transcription_style: normalized
+    license: mit
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier1_gold
+    expected_count: 78
+    max_samples: 0
+    adapter_kwargs:
+      splits: ["train", "test"]
+      image_col: image_path
+      text_col: answer_text
+
+  # =========================================================================
+  # OPTIONAL / EXCLUDED SOURCES (Documented for Provenance & Future Phases)
+  # =========================================================================
+  - id: iam_sentences
+    source_dataset: alpayariyak/IAM_Sentences
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/alpayariyak/IAM_Sentences
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "Derived from same IAM forms already covered at paragraph level by iam-pagelevel (enable with --include-sentences to top up)."
+    requires_hf_auth: false
+    granularity: sentence
+    language: en
+    script: Latin
+    domain: forms
+    subject: general
+    transcription_style: normalized
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+    expected_count: 5663
+    max_samples: 1500
+    adapter_kwargs:
+      splits: ["train"]
+      image_col: image
+      text_col: text
+      min_word_count: 8
+
+  - id: omni_handwriting_ocr
+    source_dataset: gzn020619/OmniHandwritingOCR
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/gzn020619/OmniHandwritingOCR
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "Gated MLLM diagnostic benchmark (includes Chinese/math); keep out of training corpus."
+    requires_hf_auth: true
+    granularity: page
+    language: multi
+    script: Mixed
+    domain: benchmark
+    license: unknown
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+
+  - id: iam_line_teklia
+    source_dataset: Teklia/IAM-line
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/Teklia/IAM-line
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "Single-line crops; excluded to prevent line-crop bias on full-page VLM OCR."
+    granularity: line
+    language: en
+    script: Latin
+    domain: forms
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+
+  - id: corto_handwritten_text
+    source_dataset: corto-ai/handwritten-text
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/corto-ai/handwritten-text
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "Verified single-line crops (2467x128 IAM lines); excluded under page/paragraph policy."
+    granularity: line
+    language: en
+    script: Latin
+    domain: forms
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+
+  - id: landlord_names_kaggle
+    source_dataset: landlord/handwriting-recognition
+    source_platform: kaggle
+    source_url: https://www.kaggle.com/datasets/landlord/handwriting-recognition
+    adapter: kaggle_zip
+    enabled: false
+    disabled_reason: "400k+ isolated handwritten names; single-word noise hurts paragraph/page OCR."
+    granularity: word
+    language: en
+    script: Latin
+    domain: names
+    license: cc0-1.0
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier2_curated
+
+  - id: imgur5k_staghado
+    source_dataset: staghado/IMGUR-dataset
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/staghado/IMGUR-dataset
+    adapter: none
+    enabled: false
+    disabled_reason: "In-the-wild word/line crops; excluded under page/paragraph focus."
+    granularity: line
+    language: en
+    script: Latin
+    domain: in_the_wild
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+
+  - id: mathwriting_human
+    source_dataset: deepcopy/MathWriting-human
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/deepcopy/MathWriting-human
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "Isolated math-to-LaTeX expressions (250k+); deferred until STEM/math phase."
+    granularity: expression
+    language: en
+    script: Math
+    domain: math
+    license: cc-by-4.0
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier1_gold
+
+  - id: rimes_2011_line
+    source_dataset: Teklia/RIMES-2011-line
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/Teklia/RIMES-2011-line
+    adapter: hf_parquet
+    enabled: false
+    disabled_reason: "French handwritten lines; excluded under English-only agreement."
+    granularity: line
+    language: fr
+    script: Latin
+    domain: mail
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+
+  - id: bentham_historical
+    source_dataset: staghado/Bentham
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/staghado/Bentham
+    adapter: none
+    enabled: false
+    disabled_reason: "18th-19th century historical cursive manuscripts; poor domain match for modern student exams."
+    granularity: line
+    language: en
+    script: Latin
+    domain: historical
+    license: research-only
+    commercial_ok: false
+    redistribution_allowed: false
+    source_trust_tier: tier2_curated
+
+  - id: tfg_exam_processing
+    source_dataset: JoelMoreno99/tfg-exam-processing
+    source_platform: github
+    source_url: https://github.com/JoelMoreno99/tfg-exam-processing
+    adapter: none
+    enabled: false
+    disabled_reason: "Spanish UAB student ID digit (NIU) recognition set, not English paragraph/essay OCR transcripts."
+    granularity: page
+    language: es
+    script: Latin
+    domain: exam_id
+    license: mit
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier2_curated
+
+  - id: aes_essay_benchmark
+    source_dataset: jatinmehra/Automated-Essay-Scoring-2.0
+    source_platform: huggingface
+    source_url: https://huggingface.co/datasets/jatinmehra/Automated-Essay-Scoring-2.0
+    adapter: none
+    enabled: false
+    disabled_reason: "Text-only essay scoring dataset (no handwritten images); optional reference for --run-judge only."
+    granularity: text_only
+    language: en
+    script: Latin
+    domain: judge_rubric
+    license: open
+    commercial_ok: true
+    redistribution_allowed: true
+    source_trust_tier: tier2_curated

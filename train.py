@@ -108,10 +108,32 @@ def load_training_splits(
     image_col: str = "image",
     text_col: str = "text",
     val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
     max_samples: int = 0,
     seed: int = 42,
+    strategy: str = "group_hash",
+    source_filter: str | None = None,
+    granularity_filter: str | None = None,
+    commercial_only: bool = False,
 ):
-    """Load train/validation splits from a Hugging Face Dataset or local/Kaggle folder."""
+    """Load train/validation splits from a Data Lake, Hugging Face Dataset, or local folder."""
+    from data_lake.loader import is_data_lake_target, load_lake_training_splits
+
+    if is_data_lake_target(dataset_id):
+        return load_lake_training_splits(
+            dataset_id,
+            image_col=image_col,
+            text_col=text_col,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+            strategy=strategy,
+            source_filter=source_filter,
+            granularity_filter=granularity_filter,
+            commercial_only=commercial_only,
+            max_samples=max_samples,
+        )
+
     from datasets import Dataset, DatasetDict, Image as HFImage, load_dataset
 
     local_path = Path(dataset_id)
@@ -201,10 +223,20 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         args.dataset_id,
         image_col=args.image_col,
         text_col=args.text_col,
+        val_ratio=args.val_ratio,
+        test_ratio=args.test_ratio,
         max_samples=args.max_samples,
+        seed=args.split_seed,
+        strategy=args.split_strategy,
+        source_filter=args.source_filter,
+        granularity_filter=args.granularity,
+        commercial_only=args.commercial_only,
     )
+    import cv2
+
+    cv2.setNumThreads(1)
     rows_list = list(train_ds)
-    max_workers = min(8, os.cpu_count() or 4)
+    max_workers = max(1, (os.cpu_count() or 4) // max(1, world_size))
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
         train_conv = list(
             pool.map(
@@ -388,6 +420,18 @@ def main() -> None:
     parser.add_argument("--image-col", default="image", help="Image column name.")
     parser.add_argument("--text-col", default="text", help="Ground truth text column name.")
     parser.add_argument("--max-samples", type=int, default=0, help="Limit training pages (0 = all).")
+    parser.add_argument("--test-ratio", type=float, default=0.15, help="Code-level held-out test ratio for Data Lake.")
+    parser.add_argument("--val-ratio", type=float, default=0.0, help="Optional validation ratio for Data Lake.")
+    parser.add_argument("--split-seed", type=int, default=42, help="Deterministic seed for Data Lake code splitting.")
+    parser.add_argument(
+        "--split-strategy",
+        choices=["group_hash", "stratified_source", "upstream"],
+        default="group_hash",
+        help="Code-level split strategy for unsplit Data Lakes.",
+    )
+    parser.add_argument("--source-filter", default=None, help="Filter Data Lake to one source_dataset.")
+    parser.add_argument("--granularity", default=None, help="Filter Data Lake granularity (page|paragraph|sentence).")
+    parser.add_argument("--commercial-only", action="store_true", help="Filter Data Lake to commercial_ok=True rows.")
     parser.add_argument("--output-dir", default="./checkpoints", help="Local checkpoint directory.")
     parser.add_argument("--epochs", type=int, default=3, help="Number of training epochs.")
     parser.add_argument("--max-steps", type=int, default=-1, help="Optional max steps override.")
