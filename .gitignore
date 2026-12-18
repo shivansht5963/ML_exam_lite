@@ -6,3 +6,4 @@ _kaggle_lake/
 .lake_cache/
 eval_report*.json
 .env
+.gravitas/

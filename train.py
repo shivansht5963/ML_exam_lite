@@ -1,20 +1,13 @@
-"""VLM fine-tuning and Hugging Face Hub launcher for full-page exam OCR.
+"""Production-grade QLoRA VLM fine-tuning for full-page & paragraph exam OCR.
 
-Built exclusively for Vision-Language Models (Qwen3-VL, Qwen2.5-VL, Gemma 3/4)
-using 4-bit QLoRA (Unsloth FastVisionModel with transformers+peft fallback).
-
-Designed for GitHub-to-Kaggle automation:
-  - Source code lives on GitHub.
-  - Dataset ID, base VLM, and target HF Hub repo are passed via CLI/env from Kaggle.
-  - Supports Hugging Face datasets (e.g. `radhakrishnadeshpande/gnhk-pagelevel`)
-    or local/Kaggle directories (`/kaggle/input/...` with ground_truth.csv/json).
-
-Examples:
-    # Fine-tune Qwen3-VL-4B on full-page GNHK and push adapter to Hugging Face Hub
-    python train.py --preprocess --dataset-id radhakrishnadeshpande/gnhk-pagelevel --hub-model-id your-user/exam-ocr-v0
-
-    # Switch to Gemma 3 4B vision model without editing any code
-    python train.py --base-model unsloth/gemma-3-4b-it-bnb-4bit --dataset-id /kaggle/input/exam-pages --hub-model-id your-user/exam-ocr-gemma
+Built for Vision-Language Models (Qwen3-VL, Qwen2.5-VL, Gemma 3) using 4-bit
+QLoRA (Unsloth FastVisionModel with transformers+peft fallback):
+  - Explicit multi-GPU DDP device pinning (`LOCAL_RANK`) for Kaggle T4 x2
+  - Rank-0 disk-cached OpenCV preprocessing + pixel-budget resizing (zero RAM OOM)
+  - Lazy `datasets.Dataset.with_transform(...)` sample loading
+  - Assistant-only response loss masking (`train_on_responses_only=True`)
+  - Validation evaluation (`val_ratio=0.10`), cosine LR, step checkpoints, early stopping
+  - Crash-resumable checkpoints + clean Kaggle local adapter saving (`--no-push` default)
 """
 
 from __future__ import annotations
@@ -22,17 +15,24 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import hashlib
+import inspect
 import json
 import os
+import shutil
+import time
 from pathlib import Path
 from typing import Any
 
-from preprocess import preprocess_image
+from PIL import Image
 
-DIPLOMATIC_PROMPT = (
-    "Transcribe this handwritten English exam answer verbatim. "
-    "Preserve spelling errors. Wrap crossed-out words in [del]...[/del]."
+from ocr_utils import (
+    DIPLOMATIC_PROMPT,
+    HANDWRITING_OCR_PROMPT,
+    get_response_template_parts,
+    resize_image_for_vlm,
 )
+from preprocess import preprocess_image
 
 
 def _load_ground_truth_records(data_dir: Path) -> list[dict[str, str]]:
@@ -107,7 +107,7 @@ def load_training_splits(
     *,
     image_col: str = "image",
     text_col: str = "text",
-    val_ratio: float = 0.15,
+    val_ratio: float = 0.10,
     test_ratio: float = 0.15,
     max_samples: int = 0,
     seed: int = 42,
@@ -132,81 +132,181 @@ def load_training_splits(
             granularity_filter=granularity_filter,
             commercial_only=commercial_only,
             max_samples=max_samples,
+            decode_images=False,
         )
 
     from datasets import Dataset, DatasetDict, Image as HFImage, load_dataset
 
     local_path = Path(dataset_id)
+    eff_val = val_ratio if val_ratio > 0 else 0.10
     if local_path.exists() and local_path.is_dir():
         records = _load_ground_truth_records(local_path)
         train_rows = [r for r in records if (r.get("split") or "train") == "train"]
-        val_rows = [r for r in records if r.get("split") in ("validation", "val", "test")]
+        val_rows = [r for r in records if r.get("split") in ("validation", "val")]
         if train_rows and val_rows:
             train_ds = Dataset.from_dict(
                 {
-                    image_col: [str(local_path / r["image"]) for r in train_rows],
+                    "image_path": [str(local_path / r["image"]) for r in train_rows],
                     text_col: [r["text"] for r in train_rows],
                 }
-            ).cast_column(image_col, HFImage())
+            )
             val_ds = Dataset.from_dict(
                 {
-                    image_col: [str(local_path / r["image"]) for r in val_rows],
+                    "image_path": [str(local_path / r["image"]) for r in val_rows],
                     text_col: [r["text"] for r in val_rows],
                 }
-            ).cast_column(image_col, HFImage())
+            )
         else:
             raw_ds = Dataset.from_dict(
                 {
-                    image_col: [str(local_path / r["image"]) for r in records],
+                    "image_path": [str(local_path / r["image"]) for r in records],
                     text_col: [r["text"] for r in records],
                 }
-            ).cast_column(image_col, HFImage())
-            split_ds: DatasetDict = raw_ds.train_test_split(test_size=val_ratio, seed=seed)
+            )
+            split_ds: DatasetDict = raw_ds.train_test_split(test_size=eff_val, seed=seed)
             train_ds, val_ds = split_ds["train"], split_ds["test"]
     else:
         loaded = load_dataset(dataset_id)
         if isinstance(loaded, DatasetDict):
-            if "train" in loaded and ("validation" in loaded or "test" in loaded):
-                val_key = "validation" if "validation" in loaded else "test"
-                train_ds, val_ds = loaded["train"], loaded[val_key]
+            if "train" in loaded and "validation" in loaded:
+                train_ds, val_ds = loaded["train"], loaded["validation"]
+            elif "train" in loaded:
+                split_ds = loaded["train"].train_test_split(test_size=eff_val, seed=seed)
+                train_ds, val_ds = split_ds["train"], split_ds["test"]
             else:
                 first_split = next(iter(loaded.keys()))
-                split_ds = loaded[first_split].train_test_split(test_size=val_ratio, seed=seed)
+                split_ds = loaded[first_split].train_test_split(test_size=eff_val, seed=seed)
                 train_ds, val_ds = split_ds["train"], split_ds["test"]
         else:
-            split_ds = loaded.train_test_split(test_size=val_ratio, seed=seed)
+            split_ds = loaded.train_test_split(test_size=eff_val, seed=seed)
             train_ds, val_ds = split_ds["train"], split_ds["test"]
+        if image_col not in train_ds.column_names and "image_path" not in train_ds.column_names:
+            train_ds = train_ds.cast_column(image_col, HFImage())
 
     if max_samples > 0:
         train_ds = train_ds.select(range(min(max_samples, len(train_ds))))
     return train_ds, val_ds
 
 
-def _format_vlm_sample(
-    sample: dict[str, Any],
-    *,
-    image_col: str,
-    text_col: str,
-    use_preprocess: bool,
-) -> dict[str, Any]:
-    raw_img = sample.get(image_col) or sample.get("image") or sample.get("image_path")
-    img = preprocess_image(raw_img) if use_preprocess else raw_img.convert("RGB")
-    txt = sample.get(text_col) if text_col in sample else sample.get("text") or sample.get("answer_text", "")
+def _format_vlm_message(image: Image.Image, text: str) -> dict[str, Any]:
     return {
         "messages": [
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": DIPLOMATIC_PROMPT},
-                    {"type": "image", "image": img},
+                    {"type": "text", "text": HANDWRITING_OCR_PROMPT},
+                    {"type": "image", "image": image},
                 ],
             },
             {
                 "role": "assistant",
-                "content": [{"type": "text", "text": str(txt).strip()}],
+                "content": [{"type": "text", "text": str(text).strip()}],
             },
         ]
     }
+
+
+def _cache_preprocessed_split(
+    ds,
+    *,
+    cache_dir: Path,
+    image_col: str,
+    text_col: str,
+    use_preprocess: bool,
+    remove_lines: bool,
+    max_pixels: int,
+    max_workers: int,
+) -> tuple[list[str], list[str]]:
+    """Preprocess & resize images once to disk so training uses minimal RAM and fast epochs."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cols = set(ds.column_names)
+    has_path = "image_path" in cols
+
+    def _prepare_row(idx: int) -> tuple[str, str]:
+        row = ds[idx]
+        txt = str(row.get(text_col) if text_col in row else row.get("text") or row.get("answer_text", ""))
+        sid = str(row.get("sample_id") or "")
+        src_path = row.get("image_path") if has_path else None
+
+        key_input = sid or str(src_path or f"row_{idx}")
+        digest = hashlib.sha256(key_input.encode("utf-8")).hexdigest()[:16]
+        out_path = cache_dir / f"{digest}_{'clean' if use_preprocess else 'raw'}.jpg"
+
+        if not out_path.exists():
+            if src_path is not None:
+                raw_img = Image.open(src_path).convert("RGB")
+            else:
+                raw_obj = row.get(image_col) or row.get("image")
+                raw_img = raw_obj.convert("RGB") if isinstance(raw_obj, Image.Image) else Image.open(raw_obj).convert("RGB")
+
+            proc_img = preprocess_image(raw_img, remove_lines=remove_lines) if use_preprocess else raw_img
+            sized = resize_image_for_vlm(proc_img, max_pixels=max_pixels)
+            sized.save(out_path, format="JPEG", quality=95, optimize=True)
+        return str(out_path), txt
+
+    indices = list(range(len(ds)))
+    if not indices:
+        return [], []
+
+    import cv2
+
+    cv2.setNumThreads(1)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        results = list(pool.map(_prepare_row, indices))
+    return [r[0] for r in results], [r[1] for r in results]
+
+
+def build_lazy_vlm_dataset(image_paths: list[str], texts: list[str]):
+    """Create a lazy `datasets.Dataset` that decodes each cached image only when fetched."""
+    from datasets import Dataset
+
+    ds = Dataset.from_dict({"cached_image_path": image_paths, "text": texts})
+
+    def _transform_batch(batch: dict[str, list[str]]) -> dict[str, list[list[dict[str, Any]]]]:
+        msgs = []
+        for img_path, txt in zip(batch["cached_image_path"], batch["text"]):
+            with Image.open(img_path) as im:
+                rgb = im.convert("RGB")
+            msgs.append(_format_vlm_message(rgb, txt)["messages"])
+        return {"messages": msgs}
+
+    return ds.with_transform(_transform_batch)
+
+
+def build_vision_collator(collator_cls, model: Any, tokenizer: Any, model_id: str):
+    """Instantiate UnslothVisionDataCollator with response-only masking when supported."""
+    sig = inspect.signature(collator_cls.__init__)
+    params = sig.parameters
+    kwargs: dict[str, Any] = {}
+    if "train_on_responses_only" in params:
+        inst_part, resp_part = get_response_template_parts(model_id)
+        kwargs["train_on_responses_only"] = True
+        if "instruction_part" in params:
+            kwargs["instruction_part"] = inst_part
+        if "response_part" in params:
+            kwargs["response_part"] = resp_part
+        if "force_match" in params:
+            kwargs["force_match"] = False
+    return collator_cls(model, tokenizer, **kwargs)
+
+
+def find_latest_checkpoint(output_dir: str | Path) -> str | None:
+    """Return the highest-step valid Trainer checkpoint in output_dir, or None."""
+    root = Path(output_dir)
+    if not root.exists():
+        return None
+    ckpts: list[tuple[int, Path]] = []
+    for sub in root.iterdir():
+        if sub.is_dir() and sub.name.startswith("checkpoint-") and (sub / "trainer_state.json").exists():
+            try:
+                step = int(sub.name.split("-", 1)[1])
+                ckpts.append((step, sub))
+            except ValueError:
+                continue
+    if not ckpts:
+        return None
+    ckpts.sort(key=lambda item: item[0])
+    return str(ckpts[-1][1])
 
 
 def train_vlm_qlora(args: argparse.Namespace) -> None:
@@ -218,52 +318,116 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     is_main = local_rank == 0
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
 
-    train_ds, val_ds = load_training_splits(
-        args.dataset_id,
-        image_col=args.image_col,
-        text_col=args.text_col,
-        val_ratio=args.val_ratio,
-        test_ratio=args.test_ratio,
-        max_samples=args.max_samples,
-        seed=args.split_seed,
-        strategy=args.split_strategy,
-        source_filter=args.source_filter,
-        granularity_filter=args.granularity,
-        commercial_only=args.commercial_only,
-    )
-    import cv2
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    prep_manifest_path = out_dir / ".prep_done.json"
 
-    cv2.setNumThreads(1)
-    rows_list = list(train_ds)
-    max_workers = max(1, (os.cpu_count() or 4) // max(1, world_size))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-        train_conv = list(
-            pool.map(
-                lambda row: _format_vlm_sample(
-                    row,
-                    image_col=args.image_col,
-                    text_col=args.text_col,
-                    use_preprocess=args.preprocess,
-                ),
-                rows_list,
-            )
+    if is_main:
+        # Warm HF model cache once before DDP ranks load to prevent concurrent download races
+        if not Path(args.base_model).exists():
+            from huggingface_hub import snapshot_download
+
+            snapshot_download(args.base_model)
+
+        train_ds, val_ds = load_training_splits(
+            args.dataset_id,
+            image_col=args.image_col,
+            text_col=args.text_col,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+            max_samples=args.max_samples,
+            seed=args.split_seed,
+            strategy=args.split_strategy,
+            source_filter=args.source_filter,
+            granularity_filter=args.granularity,
+            commercial_only=args.commercial_only,
         )
+        cache_root = out_dir / ".cache_images"
+        n_workers = max(1, os.cpu_count() or 4)
+        print(
+            f"[Rank 0] Caching & preprocessing train={len(train_ds)}, "
+            f"val={len(val_ds) if val_ds is not None else 0} across {n_workers} CPU workers "
+            f"(max_pixels={args.max_pixels})...",
+            flush=True,
+        )
+        train_paths, train_texts = _cache_preprocessed_split(
+            train_ds,
+            cache_dir=cache_root / "train",
+            image_col=args.image_col,
+            text_col=args.text_col,
+            use_preprocess=args.preprocess,
+            remove_lines=args.remove_lines,
+            max_pixels=args.max_pixels,
+            max_workers=n_workers,
+        )
+        val_paths, val_texts = (
+            _cache_preprocessed_split(
+                val_ds,
+                cache_dir=cache_root / "val",
+                image_col=args.image_col,
+                text_col=args.text_col,
+                use_preprocess=args.preprocess,
+                remove_lines=args.remove_lines,
+                max_pixels=args.max_pixels,
+                max_workers=n_workers,
+            )
+            if val_ds is not None
+            else ([], [])
+        )
+        prep_manifest_path.write_text(
+            json.dumps(
+                {
+                    "train_paths": train_paths,
+                    "train_texts": train_texts,
+                    "val_paths": val_paths,
+                    "val_texts": val_texts,
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        while not prep_manifest_path.exists():
+            time.sleep(0.5)
+
+    prep_data = json.loads(prep_manifest_path.read_text(encoding="utf-8"))
+    train_dataset = build_lazy_vlm_dataset(prep_data["train_paths"], prep_data["train_texts"])
+    val_dataset = (
+        build_lazy_vlm_dataset(prep_data["val_paths"], prep_data["val_texts"])
+        if prep_data["val_paths"]
+        else None
+    )
+
     if is_main:
         print(
-            f"Prepared {len(train_conv)} training pages (held-out val: {len(val_ds)}) "
-            f"across {world_size} GPU process(es)"
+            f"Prepared lazy train={len(train_dataset)}, val={len(val_dataset) if val_dataset else 0} "
+            f"across {world_size} GPU process(es)",
+            flush=True,
         )
 
+    resume_ckpt = find_latest_checkpoint(out_dir) if args.auto_resume else None
+    if is_main and resume_ckpt:
+        print(f"Resuming training from checkpoint: {resume_ckpt}", flush=True)
+
+    trainer_stats = None
+    best_ckpt = ""
+    best_metric = None
+    log_history: list[dict[str, Any]] = []
+
     try:
+        from transformers import EarlyStoppingCallback
         from trl import SFTConfig, SFTTrainer
         from unsloth import FastVisionModel, is_bf16_supported
         from unsloth.trainer import UnslothVisionDataCollator
 
+        device_map = {"": local_rank} if torch.cuda.is_available() else None
         model, tokenizer = FastVisionModel.from_pretrained(
             args.base_model,
             load_in_4bit=True,
             use_gradient_checkpointing="unsloth",
+            device_map=device_map,
         )
         model = FastVisionModel.get_peft_model(
             model,
@@ -275,39 +439,70 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
             lora_alpha=args.lora_alpha,
             lora_dropout=0.0,
             bias="none",
-            random_state=42,
+            random_state=args.split_seed,
         )
         FastVisionModel.for_training(model)
 
-        sft_args = SFTConfig(
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            warmup_steps=5,
-            num_train_epochs=args.epochs,
-            max_steps=args.max_steps,
-            learning_rate=args.lr,
-            fp16=not is_bf16_supported(),
-            bf16=is_bf16_supported(),
-            logging_steps=5,
-            save_strategy="epoch",
-            output_dir=args.output_dir,
-            optim="adamw_8bit",
-            remove_unused_columns=False,
-            dataset_text_field="",
-            dataset_kwargs={"skip_prepare_dataset": True},
-            max_seq_length=2048,
-            dataloader_drop_last=(world_size > 1),
-            ddp_find_unused_parameters=False,
-            report_to="none",
+        has_val = val_dataset is not None and len(val_dataset) > 0
+        sft_kwargs: dict[str, Any] = {
+            "per_device_train_batch_size": args.batch_size,
+            "per_device_eval_batch_size": 1,
+            "gradient_accumulation_steps": args.grad_accum,
+            "warmup_ratio": 0.05,
+            "num_train_epochs": args.epochs,
+            "max_steps": args.max_steps,
+            "learning_rate": args.lr,
+            "lr_scheduler_type": "cosine",
+            "weight_decay": 0.01,
+            "max_grad_norm": 1.0,
+            "fp16": not is_bf16_supported(),
+            "bf16": is_bf16_supported(),
+            "logging_steps": 5,
+            "save_strategy": "steps",
+            "save_steps": args.save_steps,
+            "save_total_limit": 2,
+            "eval_strategy": "steps" if has_val else "no",
+            "eval_steps": args.save_steps if has_val else None,
+            "load_best_model_at_end": has_val,
+            "metric_for_best_model": "eval_loss" if has_val else None,
+            "greater_is_better": False if has_val else None,
+            "output_dir": str(out_dir),
+            "optim": "adamw_8bit",
+            "remove_unused_columns": False,
+            "dataset_text_field": "",
+            "dataset_kwargs": {"skip_prepare_dataset": True},
+            "max_seq_length": 2048,
+            "dataloader_num_workers": 0,
+            "dataloader_drop_last": (world_size > 1),
+            "ddp_find_unused_parameters": False,
+            "seed": args.split_seed,
+            "report_to": "none",
+        }
+        valid_sft_params = inspect.signature(SFTConfig.__init__).parameters
+        filtered_sft = {k: v for k, v in sft_kwargs.items() if k in valid_sft_params and v is not None}
+        if "eval_strategy" not in valid_sft_params and "evaluation_strategy" in valid_sft_params:
+            filtered_sft["evaluation_strategy"] = "steps" if has_val else "no"
+        sft_args = SFTConfig(**filtered_sft)
+
+        collator = build_vision_collator(UnslothVisionDataCollator, model, tokenizer, args.base_model)
+        callbacks = (
+            [EarlyStoppingCallback(early_stopping_patience=args.early_stopping_patience)]
+            if (has_val and args.early_stopping_patience > 0)
+            else []
         )
         trainer = SFTTrainer(
             model=model,
             tokenizer=tokenizer,
-            data_collator=UnslothVisionDataCollator(model, tokenizer),
-            train_dataset=train_conv,
+            data_collator=collator,
+            train_dataset=train_dataset,
+            eval_dataset=val_dataset if has_val else None,
+            callbacks=callbacks,
             args=sft_args,
         )
-        trainer.train()
+        trainer_stats = trainer.train(resume_from_checkpoint=resume_ckpt)
+        best_ckpt = str(getattr(trainer.state, "best_model_checkpoint", "") or "")
+        best_metric = getattr(trainer.state, "best_metric", None)
+        log_history = list(getattr(trainer.state, "log_history", []) or [])
 
     except ImportError as exc:
         if not args.allow_hf_fallback:
@@ -355,32 +550,70 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         trainer = SFTTrainer(
             model=model,
             args=SFTConfig(
-                output_dir=args.output_dir,
+                output_dir=str(out_dir),
                 per_device_train_batch_size=args.batch_size,
                 gradient_accumulation_steps=args.grad_accum,
                 num_train_epochs=args.epochs,
                 max_steps=args.max_steps,
                 learning_rate=args.lr,
+                lr_scheduler_type="cosine",
+                warmup_ratio=0.05,
                 fp16=torch.cuda.is_available(),
-                save_strategy="epoch",
+                save_strategy="steps",
+                save_steps=args.save_steps,
+                save_total_limit=2,
                 remove_unused_columns=False,
                 report_to="none",
             ),
-            train_dataset=train_conv,
+            train_dataset=train_dataset,
             data_collator=collate_fn,
         )
-        trainer.train()
+        trainer_stats = trainer.train(resume_from_checkpoint=resume_ckpt)
+        log_history = list(getattr(trainer.state, "log_history", []) or [])
 
     if is_main:
-        model.save_pretrained(args.output_dir)
-        tokenizer.save_pretrained(args.output_dir)
-        print(f"Saved fine-tuned VLM adapter locally to {args.output_dir}")
+        model.save_pretrained(str(out_dir))
+        tokenizer.save_pretrained(str(out_dir))
+        metrics_payload = {
+            "base_model": args.base_model,
+            "dataset_id": args.dataset_id,
+            "train_samples": len(train_dataset),
+            "val_samples": len(val_dataset) if val_dataset else 0,
+            "epochs": args.epochs,
+            "lr": args.lr,
+            "lora_r": args.lora_r,
+            "lora_alpha": args.lora_alpha,
+            "max_pixels": args.max_pixels,
+            "best_model_checkpoint": best_ckpt,
+            "best_eval_loss": best_metric,
+            "train_metrics": getattr(trainer_stats, "metrics", {}) if trainer_stats else {},
+            "log_history": log_history,
+        }
+        (out_dir / "training_metrics.json").write_text(
+            json.dumps(metrics_payload, indent=2), encoding="utf-8"
+        )
+        shutil.rmtree(out_dir / ".cache_images", ignore_errors=True)
+        prep_manifest_path.unlink(missing_ok=True)
+        if not args.keep_checkpoints:
+            for sub in out_dir.iterdir():
+                if sub.is_dir() and sub.name.startswith("checkpoint-"):
+                    shutil.rmtree(sub, ignore_errors=True)
+        print(f"Saved fine-tuned VLM adapter & training_metrics.json -> {out_dir}", flush=True)
 
         if not args.no_push:
             target_repo = resolve_hub_repo_id(args.hub_model_id)
             model.push_to_hub(target_repo, private=not args.public_model)
             tokenizer.push_to_hub(target_repo, private=not args.public_model)
-            print(f"Pushed model & processor to Hugging Face Hub: {target_repo}")
+            print(f"Pushed model & processor to Hugging Face Hub: {target_repo}", flush=True)
+
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+            dist.destroy_process_group()
+    except Exception:
+        pass
 
 
 def resolve_hub_repo_id(repo_id: str) -> str:
@@ -404,8 +637,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fine-tune Qwen/Gemma VLM for full-page exam OCR.")
     parser.add_argument(
         "--base-model",
-        default=os.environ.get("EXAM_BASE_MODEL", "unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit"),
-        help="Base VLM (e.g. unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit or unsloth/gemma-3-4b-it-bnb-4bit).",
+        default=os.environ.get("EXAM_BASE_MODEL", "unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit"),
+        help="Base VLM (e.g. unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit or unsloth/Qwen3-VL-4B-Instruct-unsloth-bnb-4bit).",
     )
     parser.add_argument(
         "--dataset-id",
@@ -414,14 +647,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--hub-model-id",
-        default=os.environ.get("EXAM_HUB_MODEL_ID", "your-team/exam-ocr-v0"),
-        help="Target Hugging Face Hub repository ID for push_to_hub().",
+        default=os.environ.get("EXAM_HUB_MODEL_ID", "your-team/exam-ocr-8b-v1"),
+        help="Target Hugging Face Hub repository ID if pushing to HF.",
     )
     parser.add_argument("--image-col", default="image", help="Image column name.")
     parser.add_argument("--text-col", default="text", help="Ground truth text column name.")
     parser.add_argument("--max-samples", type=int, default=0, help="Limit training pages (0 = all).")
     parser.add_argument("--test-ratio", type=float, default=0.15, help="Code-level held-out test ratio for Data Lake.")
-    parser.add_argument("--val-ratio", type=float, default=0.0, help="Optional validation ratio for Data Lake.")
+    parser.add_argument("--val-ratio", type=float, default=0.10, help="Validation ratio carved from non-test rows.")
     parser.add_argument("--split-seed", type=int, default=42, help="Deterministic seed for Data Lake code splitting.")
     parser.add_argument(
         "--split-strategy",
@@ -432,21 +665,27 @@ def main() -> None:
     parser.add_argument("--source-filter", default=None, help="Filter Data Lake to one source_dataset.")
     parser.add_argument("--granularity", default=None, help="Filter Data Lake granularity (page|paragraph|sentence).")
     parser.add_argument("--commercial-only", action="store_true", help="Filter Data Lake to commercial_ok=True rows.")
-    parser.add_argument("--output-dir", default="./checkpoints", help="Local checkpoint directory.")
-    parser.add_argument("--epochs", type=int, default=3, help="Number of training epochs.")
+    parser.add_argument("--output-dir", default="./checkpoints", help="Local/Kaggle model output directory.")
+    parser.add_argument("--epochs", type=int, default=3, help="Max training epochs (early-stopped via val_loss).")
     parser.add_argument("--max-steps", type=int, default=-1, help="Optional max steps override.")
-    parser.add_argument("--batch-size", type=int, default=2, help="Per-device train batch size.")
-    parser.add_argument("--grad-accum", type=int, default=4, help="Gradient accumulation steps.")
-    parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate.")
+    parser.add_argument("--batch-size", type=int, default=1, help="Per-device train batch size (1 recommended for 8B on T4).")
+    parser.add_argument("--grad-accum", type=int, default=8, help="Gradient accumulation steps.")
+    parser.add_argument("--lr", type=float, default=1e-4, help="Peak learning rate for cosine schedule.")
     parser.add_argument("--lora-r", type=int, default=16, help="LoRA rank.")
-    parser.add_argument("--lora-alpha", type=int, default=16, help="LoRA alpha.")
+    parser.add_argument("--lora-alpha", type=int, default=32, help="LoRA alpha.")
+    parser.add_argument("--max-pixels", type=int, default=896 * 896, help="Max image pixel budget matching evaluate.py.")
+    parser.add_argument("--save-steps", type=int, default=50, help="Eval & checkpoint interval in optimizer steps.")
+    parser.add_argument("--early-stopping-patience", type=int, default=3, help="Eval patience before early stopping (0=off).")
+    parser.add_argument("--auto-resume", action="store_true", help="Auto-resume from latest checkpoint-* in --output-dir.")
+    parser.add_argument("--keep-checkpoints", action="store_true", help="Keep intermediate checkpoint-* dirs after final save.")
     parser.add_argument("--preprocess", action="store_true", help="Run OpenCV cleanup on images.")
+    parser.add_argument("--remove-lines", action="store_true", help="Attenuate ruled notebook lines during preprocessing.")
     parser.add_argument(
         "--allow-hf-fallback",
         action="store_true",
         help="Fallback to transformers+peft if Unsloth is unavailable.",
     )
-    parser.add_argument("--no-push", action="store_true", help="Skip pushing to Hugging Face Hub.")
+    parser.add_argument("--no-push", action="store_true", help="Save only to --output-dir (skip HF Hub push).")
     parser.add_argument("--public-model", action="store_true", help="Push Hub repo as public.")
     parser.add_argument(
         "--upload-dataset",

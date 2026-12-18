@@ -29,12 +29,14 @@ from typing import Any
 
 from PIL import Image
 
-from preprocess import preprocess_image
-
-DIPLOMATIC_PROMPT = (
-    "Transcribe this handwritten English exam answer verbatim. "
-    "Preserve spelling errors. Wrap crossed-out words in [del]...[/del]."
+from ocr_utils import (
+    DIPLOMATIC_PROMPT,
+    HANDWRITING_OCR_PROMPT,
+    compute_dual_ocr_metrics,
+    compute_sample_ocr_metrics,
+    resize_image_for_vlm,
 )
+from preprocess import preprocess_image
 
 DEFAULT_RUBRIC = {
     "question_number": "Q1",
@@ -180,7 +182,7 @@ class GeminiClientWrapper:
     def transcribe(self, image: Image.Image) -> str:
         resp = self.client.models.generate_content(
             model=self.model_name,
-            contents=[DIPLOMATIC_PROMPT, image],
+            contents=[HANDWRITING_OCR_PROMPT, image],
         )
         return (resp.text or "").strip()
 
@@ -288,28 +290,35 @@ def load_hf_vlm_predictor(model_id: str, max_pixels: int = 896 * 896):
     except ImportError:
         from transformers import AutoModelForImageTextToText, AutoProcessor
 
-        processor = AutoProcessor.from_pretrained(model_id)
-        model = AutoModelForImageTextToText.from_pretrained(
-            model_id,
-            dtype=torch.float16 if device == "cuda" else torch.float32,
-            device_map={"": 0} if device == "cuda" else None,
-        ).eval()
+        adapter_cfg_path = Path(model_id) / "adapter_config.json"
+        if adapter_cfg_path.exists():
+            from peft import PeftModel
+
+            base_id = json.loads(adapter_cfg_path.read_text(encoding="utf-8"))["base_model_name_or_path"]
+            processor = AutoProcessor.from_pretrained(model_id)
+            base_model = AutoModelForImageTextToText.from_pretrained(
+                base_id,
+                dtype=torch.float16 if device == "cuda" else torch.float32,
+                device_map={"": 0} if device == "cuda" else None,
+            )
+            model = PeftModel.from_pretrained(base_model, model_id).eval()
+        else:
+            processor = AutoProcessor.from_pretrained(model_id)
+            model = AutoModelForImageTextToText.from_pretrained(
+                model_id,
+                dtype=torch.float16 if device == "cuda" else torch.float32,
+                device_map={"": 0} if device == "cuda" else None,
+            ).eval()
 
     def predict(image: Image.Image) -> str:
-        w, h = image.size
-        if w * h > max_pixels:
-            scale = (max_pixels / float(w * h)) ** 0.5
-            image = image.resize(
-                (max(1, int(w * scale)), max(1, int(h * scale))),
-                Image.Resampling.LANCZOS,
-            )
+        image = resize_image_for_vlm(image, max_pixels=max_pixels)
 
         messages = [
             {
                 "role": "user",
                 "content": [
                     {"type": "image"},
-                    {"type": "text", "text": DIPLOMATIC_PROMPT},
+                    {"type": "text", "text": HANDWRITING_OCR_PROMPT},
                 ],
             }
         ]
@@ -379,6 +388,8 @@ def upload_report_to_hub(
                     "raw_wer": r_row["wer"],
                     "clean_cer": c_row["cer"],
                     "clean_wer": c_row["wer"],
+                    "clean_norm_cer": c_row.get("norm_cer", c_row["cer"]),
+                    "clean_norm_wer": c_row.get("norm_wer", c_row["wer"]),
                     "ground_truth": c_row["ground_truth"],
                     "raw_prediction": r_row["prediction"],
                     "clean_prediction": c_row["prediction"],
@@ -390,6 +401,8 @@ def upload_report_to_hub(
                 "filename": row["filename"],
                 "cer": row["cer"],
                 "wer": row["wer"],
+                "norm_cer": row.get("norm_cer", row["cer"]),
+                "norm_wer": row.get("norm_wer", row["wer"]),
                 "ground_truth": row["ground_truth"],
                 "prediction": row["prediction"],
             }
@@ -436,13 +449,8 @@ def upload_report_to_hub(
 
 
 def compute_ocr_metrics(refs: list[str], hyps: list[str]) -> dict[str, float]:
-    """Compute dataset-level CER and WER using jiwer."""
-    import jiwer
-
-    return {
-        "cer": round(float(jiwer.cer(refs, hyps)), 4),
-        "wer": round(float(jiwer.wer(refs, hyps)), 4),
-    }
+    """Compute corpus-level and median exact + normalized CER/WER using jiwer."""
+    return compute_dual_ocr_metrics(refs, hyps)
 
 
 def run_eval_pass(
@@ -457,8 +465,6 @@ def run_eval_pass(
     checkpoint_every: int = 10,
 ) -> dict[str, Any]:
     """Run VLM OCR inference (+ optional Gemini AI Judge) over all test pages."""
-    import jiwer
-
     try:
         import torch
     except ImportError:
@@ -485,11 +491,11 @@ def run_eval_pass(
         refs.append(gt)
         hyps.append(pred)
 
-        cer_val = round(float(jiwer.cer(gt, pred)), 4)
-        wer_val = round(float(jiwer.wer(gt, pred)), 4)
+        metrics = compute_sample_ocr_metrics(gt, pred)
         elapsed = time.perf_counter() - t0
         print(
-            f"[{idx}/{total}] {sample['filename']} | CER={cer_val:.4f} | WER={wer_val:.4f} ({elapsed:.1f}s)",
+            f"[{idx}/{total}] {sample['filename']} | CER={metrics['cer']:.4f} "
+            f"(Norm={metrics['norm_cer']:.4f}) | WER={metrics['wer']:.4f} ({elapsed:.1f}s)",
             flush=True,
         )
 
@@ -497,8 +503,7 @@ def run_eval_pass(
             "filename": sample["filename"],
             "ground_truth": gt,
             "prediction": pred,
-            "cer": cer_val,
-            "wer": wer_val,
+            **metrics,
         }
         if sample.get("sample_id"):
             entry["sample_id"] = sample["sample_id"]
@@ -532,31 +537,48 @@ def _run_worker_shard(
     max_pixels: int,
     gpu_label: str,
 ) -> None:
-    """Execute an evaluation shard on a single isolated GPU process."""
-    import jiwer
+    """Execute an evaluation shard on a single isolated GPU process (resumable JSONL)."""
     import torch
 
     tasks = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    out_file = Path(out_path)
+    completed: dict[tuple[int, str], dict[str, Any]] = {}
+    if out_file.exists():
+        for line in out_file.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                prev = json.loads(line)
+                completed[(int(prev["idx"]), str(prev["pass_name"]))] = prev
+            except Exception:
+                continue
+
+    pending = [t for t in tasks if (int(t["idx"]), str(t["pass_name"])) not in completed]
+    if not pending:
+        print(f"[GPU {gpu_label}] All {len(tasks)} shard pages already completed in cache.", flush=True)
+        return
+
     predict_fn = load_hf_vlm_predictor(model_id, max_pixels=max_pixels)
 
-    results: list[dict[str, Any]] = []
     total = len(tasks)
+    done_offset = len(tasks) - len(pending)
     t_start = time.perf_counter()
-    with Path(out_path).open("w", encoding="utf-8") as out_f:
-        for pos, task in enumerate(tasks, start=1):
+    with out_file.open("a", encoding="utf-8") as out_f:
+        for step_idx, task in enumerate(pending, start=1):
+            pos = done_offset + step_idx
             t0 = time.perf_counter()
             with Image.open(task["image_path"]) as im:
                 img = im.convert("RGB")
             pred = predict_fn(img)
             gt = task["text"].strip()
-            cer_val = round(float(jiwer.cer(gt, pred)), 4)
-            wer_val = round(float(jiwer.wer(gt, pred)), 4)
+            metrics = compute_sample_ocr_metrics(gt, pred)
             elapsed = time.perf_counter() - t0
-            avg_sec = (time.perf_counter() - t_start) / pos
-            eta_min = ((total - pos) * avg_sec) / 60.0
+            avg_sec = (time.perf_counter() - t_start) / step_idx
+            eta_min = ((len(pending) - step_idx) * avg_sec) / 60.0
             print(
                 f"[GPU {gpu_label} | {pos}/{total}] ({task['pass_name']}) {task['filename']} "
-                f"| CER={cer_val:.4f} | WER={wer_val:.4f} ({elapsed:.1f}s, ETA={eta_min:.1f}m)",
+                f"| CER={metrics['cer']:.4f} (Norm={metrics['norm_cer']:.4f}) "
+                f"| WER={metrics['wer']:.4f} ({elapsed:.1f}s, ETA={eta_min:.1f}m)",
                 flush=True,
             )
             rec = {
@@ -567,14 +589,12 @@ def _run_worker_shard(
                 "source_dataset": task.get("source_dataset", ""),
                 "ground_truth": gt,
                 "prediction": pred,
-                "cer": cer_val,
-                "wer": wer_val,
+                **metrics,
             }
-            results.append(rec)
             out_f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            if pos % 10 == 0 or pos == total:
+            if step_idx % 10 == 0 or step_idx == len(pending):
                 out_f.flush()
-            if torch.cuda.is_available() and pos % 25 == 0:
+            if torch.cuda.is_available() and step_idx % 25 == 0:
                 torch.cuda.empty_cache()
 
 
@@ -643,16 +663,44 @@ def run_parallel_hf_eval(
     remove_lines: bool,
     judge: GeminiClientWrapper | None = None,
     rubric: dict[str, Any] | None = None,
+    cache_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Run multi-GPU data-parallel OCR inference across all available GPUs."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp = Path(tmp_dir)
+    import shutil
+
+    use_persistent_cache = cache_dir is not None
+    if use_persistent_cache:
+        work_dir = Path(cache_dir)
+        meta_file = work_dir / "eval_meta.json"
+        expected_meta = {
+            "model_id": model_id,
+            "max_pixels": max_pixels,
+            "num_samples": len(samples),
+            "num_gpus": num_gpus,
+            "include_raw": include_raw,
+            "include_clean": include_clean,
+            "remove_lines": remove_lines,
+        }
+        if meta_file.exists():
+            try:
+                if json.loads(meta_file.read_text(encoding="utf-8")) != expected_meta:
+                    shutil.rmtree(work_dir, ignore_errors=True)
+            except Exception:
+                shutil.rmtree(work_dir, ignore_errors=True)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(json.dumps(expected_meta, indent=2), encoding="utf-8")
+        tmp_ctx = None
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory()
+        work_dir = Path(tmp_ctx.name)
+
+    try:
+        tmp = work_dir
         img_dir = tmp / "images"
         img_dir.mkdir(parents=True, exist_ok=True)
 
         import cv2
 
-        # Prevent OpenCV internal threads from oversubscribing across ThreadPoolExecutor workers
         cv2.setNumThreads(1)
         max_workers = max(1, os.cpu_count() or 4)
         print(
@@ -714,6 +762,12 @@ def run_parallel_hf_eval(
             for line in out_file.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     merged.append(json.loads(line))
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    if use_persistent_cache:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
     by_pass: dict[str, list[dict[str, Any]]] = {}
     for item in merged:
@@ -732,6 +786,8 @@ def run_parallel_hf_eval(
                 "prediction": r["prediction"],
                 "cer": r["cer"],
                 "wer": r["wer"],
+                "norm_cer": r.get("norm_cer", r["cer"]),
+                "norm_wer": r.get("norm_wer", r["wer"]),
             }
             if r.get("sample_id"):
                 row["sample_id"] = r["sample_id"]
@@ -898,7 +954,14 @@ def main() -> None:
 
         if not Path(resolved_model_id).exists():
             snapshot_download(resolved_model_id)
+        else:
+            adapter_cfg = Path(resolved_model_id) / "adapter_config.json"
+            if adapter_cfg.exists():
+                base_id = json.loads(adapter_cfg.read_text(encoding="utf-8")).get("base_model_name_or_path")
+                if base_id and not Path(base_id).exists():
+                    snapshot_download(base_id)
 
+        eval_cache_dir = Path(args.output_json).with_suffix(".eval_cache") if args.output_json else None
         pass_results = run_parallel_hf_eval(
             samples,
             model_id=resolved_model_id,
@@ -909,6 +972,7 @@ def main() -> None:
             remove_lines=args.remove_lines,
             judge=judge,
             rubric=rubric,
+            cache_dir=eval_cache_dir,
         )
         if args.compare_preprocess:
             raw_res = pass_results["raw"]

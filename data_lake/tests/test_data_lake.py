@@ -30,6 +30,13 @@ from data_lake.schema import (
 )
 from data_lake.splitter import split_lake_records
 from data_lake.storage import LocalLakeStorage, S3LakeStorage, open_storage
+from ocr_utils import (
+    HANDWRITING_OCR_PROMPT,
+    get_response_template_parts,
+    normalize_ocr_text,
+    resize_image_for_vlm,
+)
+from train import build_vision_collator, find_latest_checkpoint
 
 
 def _make_sample_image(seed_val: int, size: tuple[int, int] = (320, 180)) -> Image.Image:
@@ -316,6 +323,56 @@ sources:
             self.assertTrue((out_dir / "manifests" / "source_summary.parquet").exists())
             self.assertTrue((out_dir / "manifests" / "DATA_CARD.md").exists())
             self.assertTrue((out_dir / "dataset-metadata.json").exists())
+
+    def test_ocr_utils_and_training_helpers(self):
+        self.assertIn("ONLY the handwritten text", HANDWRITING_OCR_PROMPT)
+        self.assertNotIn("[del]", HANDWRITING_OCR_PROMPT)
+        self.assertEqual(normalize_ocr_text("Hello\n  \u201cWorld\u201d\u2014Test!"), 'hello "world"-test!')
+
+        big = _make_sample_image(5, size=(3000, 4000))
+        resized = resize_image_for_vlm(big, max_pixels=896 * 896)
+        self.assertLessEqual(resized.width * resized.height, 896 * 896)
+        self.assertLess(resized.width, resized.height)
+
+        q_inst, q_resp = get_response_template_parts("unsloth/Qwen3-VL-8B-Instruct-unsloth-bnb-4bit")
+        self.assertIn("<|im_start|>assistant", q_resp)
+        self.assertIn("<|im_start|>user", q_inst)
+        g_inst, g_resp = get_response_template_parts("unsloth/gemma-3-4b-it-bnb-4bit")
+        self.assertIn("<start_of_turn>model", g_resp)
+        self.assertIn("<start_of_turn>user", g_inst)
+
+        class _FakeCollator:
+            def __init__(self, model, tokenizer, train_on_responses_only=False, instruction_part=None, response_part=None):
+                self.kwargs = {
+                    "train_on_responses_only": train_on_responses_only,
+                    "instruction_part": instruction_part,
+                    "response_part": response_part,
+                }
+
+        col = build_vision_collator(_FakeCollator, None, None, "unsloth/Qwen3-VL-8B-Instruct")
+        self.assertTrue(col.kwargs["train_on_responses_only"])
+        self.assertEqual(col.kwargs["response_part"], "<|im_start|>assistant\n")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt_root = Path(tmp)
+            (ckpt_root / "checkpoint-50").mkdir()
+            (ckpt_root / "checkpoint-50" / "trainer_state.json").write_text("{}", encoding="utf-8")
+            (ckpt_root / "checkpoint-100").mkdir()
+            (ckpt_root / "checkpoint-100" / "trainer_state.json").write_text("{}", encoding="utf-8")
+            (ckpt_root / "checkpoint-150").mkdir()
+            latest = find_latest_checkpoint(ckpt_root)
+            self.assertTrue(latest.endswith("checkpoint-100"))
+
+        base = {"source_dataset": "org/g", "granularity": "page", "commercial_ok": True, "upstream_split": "train", "image_phash": "0123456789abcdef"}
+        recs = [{**base, "sample_id": f"id_{i}", "writer_id": f"w_{i}", "document_id": f"d_{i}"} for i in range(20)]
+        sp = split_lake_records(recs, test_ratio=0.15, val_ratio=0.10, seed=42, strategy="group_hash")
+        tr_ids = {r["sample_id"] for r in sp["train"]}
+        va_ids = {r["sample_id"] for r in sp["validation"]}
+        te_ids = {r["sample_id"] for r in sp["test"]}
+        self.assertTrue(tr_ids and va_ids and te_ids)
+        self.assertFalse(tr_ids & te_ids)
+        self.assertFalse(va_ids & te_ids)
+        self.assertFalse(tr_ids & va_ids)
 
 
 if __name__ == "__main__":

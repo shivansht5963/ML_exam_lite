@@ -12,10 +12,11 @@ Full-page handwritten exam OCR using **Vision-Language Models (Qwen3-VL / Qwen2.
 
 ```text
 ML_exam_lite/
+├── ocr_utils.py        # Shared handwriting-only OCR prompt, VLM pixel resizer & dual exact/normalized CER/WER
 ├── preprocess.py       # OpenCV image cleanup (4-point warp, deskew, shadow removal, line suppression)
-├── train.py            # 4-bit QLoRA VLM training (Qwen3-VL / Gemma 3 via Unsloth) + push_to_hub()
-├── evaluate.py         # Full-page VLM baseline/eval (CER/WER) + Gemini AI Judge rubric check
-├── run_kaggle.ipynb    # 4-cell launcher (change dataset/model in Kaggle Cell 4 without editing code)
+├── train.py            # Production 4-bit QLoRA VLM training (DDP, lazy disk cache, response masking, val early stopping)
+├── evaluate.py         # Full-page multi-GPU VLM eval (raw + normalized CER/WER) + Gemini AI Judge rubric check
+├── run_kaggle.ipynb    # 4-cell GitHub-to-Kaggle launcher (train_and_eval / eval modes)
 ├── data_lake/          # Kaggle-first English page/paragraph Data Lake ETL, schemas & code splitter
 ├── requirements.txt    # Core Python dependencies
 └── README.md           # Team setup & runbook

@@ -35,7 +35,7 @@ def load_lake_training_splits(
     *,
     image_col: str = "image",
     text_col: str = "text",
-    val_ratio: float = 0.15,
+    val_ratio: float = 0.10,
     test_ratio: float = 0.15,
     seed: int = 42,
     strategy: str = "group_hash",
@@ -43,8 +43,13 @@ def load_lake_training_splits(
     granularity_filter: str | None = None,
     commercial_only: bool = False,
     max_samples: int = 0,
+    decode_images: bool = False,
 ):
-    """Load train and validation `datasets.Dataset` splits from an unsplit Data Lake."""
+    """Load leakage-safe train and validation splits from an unsplit Data Lake.
+
+    By default `decode_images=False`, returning an `image_path` column alongside `text`
+    so callers can preprocess/cache lazily without holding all full-page images in RAM.
+    """
     from datasets import Dataset, Image as HFImage
 
     storage = open_storage(dataset_id)
@@ -62,24 +67,24 @@ def load_lake_training_splits(
         commercial_only=commercial_only,
     )
     train_recs = splits["train"]
-    val_recs = splits["validation"] if splits["validation"] else splits["test"]
+    val_recs = splits["validation"]
+    test_recs = splits["test"]
+
+    # Hard anti-leakage guard: held-out test sample_ids must never enter train or val
+    test_ids = {r["sample_id"] for r in test_recs}
+    train_ids = {r["sample_id"] for r in train_recs}
+    val_ids = {r["sample_id"] for r in val_recs}
+    if train_ids & test_ids:
+        raise RuntimeError(f"Split leakage detected: {len(train_ids & test_ids)} test samples in train!")
+    if val_ids & test_ids:
+        raise RuntimeError(f"Split leakage detected: {len(val_ids & test_ids)} test samples in val!")
 
     if max_samples > 0:
         train_recs = train_recs[:max_samples]
 
-    def _to_hf_ds(items: list[dict[str, Any]]) -> Dataset:
+    def _resolve_paths(items: list[dict[str, Any]]) -> list[str]:
         if isinstance(storage, LocalLakeStorage):
-            imgs = [str(storage._resolve(r["relative_image_path"])) for r in items]
-            return Dataset.from_dict(
-                {
-                    image_col: imgs,
-                    text_col: [r["text"] for r in items],
-                    "sample_id": [r["sample_id"] for r in items],
-                    "source_dataset": [r["source_dataset"] for r in items],
-                }
-            ).cast_column(image_col, HFImage())
-
-        # Remote S3 / HF storage: cache images to disk first so Dataset uses paths cleanly
+            return [str(storage._resolve(r["relative_image_path"])) for r in items]
         cache_root = storage.cache_dir if hasattr(storage, "cache_dir") else Path("./.lake_cache")
         cache_root.mkdir(parents=True, exist_ok=True)
         local_paths: list[str] = []
@@ -90,14 +95,22 @@ def load_lake_training_splits(
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 dst.write_bytes(storage.read_bytes(rel))
             local_paths.append(str(dst))
-        return Dataset.from_dict(
-            {
-                image_col: local_paths,
-                text_col: [r["text"] for r in items],
-                "sample_id": [r["sample_id"] for r in items],
-                "source_dataset": [r["source_dataset"] for r in items],
-            }
-        ).cast_column(image_col, HFImage())
+        return local_paths
+
+    def _to_hf_ds(items: list[dict[str, Any]]) -> Dataset | None:
+        if not items:
+            return None
+        paths = _resolve_paths(items)
+        payload: dict[str, Any] = {
+            "image_path": paths,
+            text_col: [r["text"] for r in items],
+            "sample_id": [r["sample_id"] for r in items],
+            "source_dataset": [r["source_dataset"] for r in items],
+        }
+        if decode_images:
+            payload[image_col] = paths
+            return Dataset.from_dict(payload).cast_column(image_col, HFImage())
+        return Dataset.from_dict(payload)
 
     return _to_hf_ds(train_recs), _to_hf_ds(val_recs)
 
@@ -216,9 +229,13 @@ def compute_per_source_breakdown(sample_rows: list[dict[str, Any]]) -> dict[str,
 
     breakdown: dict[str, dict[str, Any]] = {}
     for src, items in sorted(grouped.items()):
-        breakdown[src] = {
+        entry: dict[str, Any] = {
             "num_samples": len(items),
             "mean_cer": round(sum(float(x["cer"]) for x in items) / len(items), 4),
             "mean_wer": round(sum(float(x["wer"]) for x in items) / len(items), 4),
         }
+        if all("norm_cer" in x for x in items):
+            entry["mean_norm_cer"] = round(sum(float(x["norm_cer"]) for x in items) / len(items), 4)
+            entry["mean_norm_wer"] = round(sum(float(x["norm_wer"]) for x in items) / len(items), 4)
+        breakdown[src] = entry
     return breakdown
