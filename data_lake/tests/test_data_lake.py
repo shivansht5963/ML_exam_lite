@@ -374,6 +374,84 @@ sources:
         self.assertFalse(va_ids & te_ids)
         self.assertFalse(tr_ids & va_ids)
 
+    def test_sft_trainer_and_config_signature_compat(self) -> None:
+        from train import build_sft_config_kwargs, build_sft_trainer_kwargs
+
+        class ModernTrainer:
+            def __init__(self, model=None, args=None, data_collator=None, train_dataset=None, eval_dataset=None, processing_class=None, callbacks=None):
+                pass
+
+        class LegacyTrainer:
+            def __init__(self, model=None, tokenizer=None, args=None, data_collator=None, train_dataset=None, eval_dataset=None, callbacks=None):
+                pass
+
+        class ModernConfig:
+            def __init__(self, output_dir="", per_device_train_batch_size=1, gradient_accumulation_steps=1, num_train_epochs=1, max_steps=-1, learning_rate=1e-4, eval_strategy="no", eval_steps=None, load_best_model_at_end=False, metric_for_best_model=None, greater_is_better=None, max_length=1024, gradient_checkpointing_kwargs=None):
+                pass
+
+        class LegacyConfig:
+            def __init__(self, output_dir="", per_device_train_batch_size=1, gradient_accumulation_steps=1, num_train_epochs=1, max_steps=-1, learning_rate=1e-4, evaluation_strategy="no", eval_steps=None, load_best_model_at_end=False, metric_for_best_model=None, greater_is_better=None, max_seq_length=1024):
+                pass
+
+        modern_tr = build_sft_trainer_kwargs(
+            ModernTrainer,
+            model="m",
+            tokenizer="tok",
+            data_collator="col",
+            train_dataset="tr",
+            eval_dataset="val",
+            callbacks=["cb"],
+            args="cfg",
+        )
+        self.assertEqual(modern_tr["processing_class"], "tok")
+        self.assertNotIn("tokenizer", modern_tr)
+        self.assertEqual(modern_tr["callbacks"], ["cb"])
+
+        legacy_tr = build_sft_trainer_kwargs(
+            LegacyTrainer,
+            model="m",
+            tokenizer="tok",
+            data_collator="col",
+            train_dataset="tr",
+            eval_dataset=None,
+            callbacks=[],
+            args="cfg",
+        )
+        self.assertEqual(legacy_tr["tokenizer"], "tok")
+        self.assertNotIn("processing_class", legacy_tr)
+        self.assertNotIn("eval_dataset", legacy_tr)
+        self.assertNotIn("callbacks", legacy_tr)
+
+        modern_cfg = build_sft_config_kwargs(
+            ModernConfig,
+            output_dir="out",
+            batch_size=1,
+            grad_accum=8,
+            epochs=3,
+            max_steps=-1,
+            lr=1e-4,
+            save_steps=50,
+            has_val=True,
+        )
+        self.assertEqual(modern_cfg["eval_strategy"], "steps")
+        self.assertEqual(modern_cfg["max_length"], 2048)
+        self.assertEqual(modern_cfg["gradient_checkpointing_kwargs"], {"use_reentrant": False})
+
+        legacy_cfg = build_sft_config_kwargs(
+            LegacyConfig,
+            output_dir="out",
+            batch_size=1,
+            grad_accum=8,
+            epochs=3,
+            max_steps=-1,
+            lr=1e-4,
+            save_steps=50,
+            has_val=False,
+        )
+        self.assertEqual(legacy_cfg["evaluation_strategy"], "no")
+        self.assertEqual(legacy_cfg["max_seq_length"], 2048)
+        self.assertNotIn("load_best_model_at_end", legacy_cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

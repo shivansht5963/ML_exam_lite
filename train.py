@@ -290,6 +290,113 @@ def build_vision_collator(collator_cls, model: Any, tokenizer: Any, model_id: st
     return collator_cls(model, tokenizer, **kwargs)
 
 
+def build_sft_config_kwargs(
+    sft_config_cls: Any,
+    *,
+    output_dir: str,
+    batch_size: int,
+    grad_accum: int,
+    epochs: int,
+    max_steps: int,
+    lr: float,
+    save_steps: int,
+    seed: int = 42,
+    world_size: int = 1,
+    has_val: bool = False,
+    fp16: bool = True,
+    bf16: bool = False,
+    max_seq_length: int = 2048,
+    use_unsloth_vlm_defaults: bool = True,
+) -> dict[str, Any]:
+    """Build SFTConfig kwargs filtered cleanly against the installed TRL/Transformers signature."""
+    valid_params = inspect.signature(sft_config_cls.__init__).parameters
+    eval_mode = "steps" if has_val else "no"
+    candidates: dict[str, Any] = {
+        "per_device_train_batch_size": batch_size,
+        "per_device_eval_batch_size": 1,
+        "gradient_accumulation_steps": grad_accum,
+        "warmup_ratio": 0.05,
+        "num_train_epochs": epochs,
+        "max_steps": max_steps,
+        "learning_rate": lr,
+        "lr_scheduler_type": "cosine",
+        "weight_decay": 0.01,
+        "max_grad_norm": 1.0,
+        "fp16": fp16,
+        "bf16": bf16,
+        "logging_steps": 5,
+        "save_strategy": "steps",
+        "save_steps": save_steps,
+        "save_total_limit": 2,
+        "output_dir": str(output_dir),
+        "optim": "adamw_8bit" if use_unsloth_vlm_defaults else "adamw_torch",
+        "remove_unused_columns": False,
+        "dataloader_num_workers": 0,
+        "dataloader_drop_last": (world_size > 1),
+        "ddp_find_unused_parameters": False,
+        "gradient_checkpointing_kwargs": {"use_reentrant": False},
+        "seed": seed,
+        "report_to": "none",
+    }
+    if use_unsloth_vlm_defaults:
+        candidates["dataset_text_field"] = ""
+        candidates["dataset_kwargs"] = {"skip_prepare_dataset": True}
+
+    if "eval_strategy" in valid_params:
+        candidates["eval_strategy"] = eval_mode
+    elif "evaluation_strategy" in valid_params:
+        candidates["evaluation_strategy"] = eval_mode
+
+    if has_val:
+        candidates["eval_steps"] = save_steps
+        candidates["load_best_model_at_end"] = True
+        candidates["metric_for_best_model"] = "eval_loss"
+        candidates["greater_is_better"] = False
+
+    if "max_seq_length" in valid_params:
+        candidates["max_seq_length"] = max_seq_length
+    elif "max_length" in valid_params:
+        candidates["max_length"] = max_seq_length
+
+    return {k: v for k, v in candidates.items() if k in valid_params and v is not None}
+
+
+def build_sft_trainer_kwargs(
+    trainer_cls: Any,
+    *,
+    model: Any,
+    tokenizer: Any,
+    data_collator: Any,
+    train_dataset: Any,
+    eval_dataset: Any = None,
+    callbacks: list[Any] | None = None,
+    args: Any = None,
+) -> dict[str, Any]:
+    """Build SFTTrainer kwargs supporting both `processing_class` (TRL >=0.12) and `tokenizer`."""
+    params = inspect.signature(trainer_cls.__init__).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    for key, val in (
+        ("model", model),
+        ("data_collator", data_collator),
+        ("train_dataset", train_dataset),
+        ("args", args),
+    ):
+        if key in params or has_var_kw:
+            kwargs[key] = val
+
+    if "processing_class" in params or (has_var_kw and "tokenizer" not in params):
+        kwargs["processing_class"] = tokenizer
+    elif "tokenizer" in params:
+        kwargs["tokenizer"] = tokenizer
+
+    if eval_dataset is not None and ("eval_dataset" in params or has_var_kw):
+        kwargs["eval_dataset"] = eval_dataset
+    if callbacks and ("callbacks" in params or has_var_kw):
+        kwargs["callbacks"] = callbacks
+    return kwargs
+
+
 def find_latest_checkpoint(output_dir: str | Path) -> str | None:
     """Return the highest-step valid Trainer checkpoint in output_dir, or None."""
     root = Path(output_dir)
@@ -444,45 +551,24 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
         FastVisionModel.for_training(model)
 
         has_val = val_dataset is not None and len(val_dataset) > 0
-        sft_kwargs: dict[str, Any] = {
-            "per_device_train_batch_size": args.batch_size,
-            "per_device_eval_batch_size": 1,
-            "gradient_accumulation_steps": args.grad_accum,
-            "warmup_ratio": 0.05,
-            "num_train_epochs": args.epochs,
-            "max_steps": args.max_steps,
-            "learning_rate": args.lr,
-            "lr_scheduler_type": "cosine",
-            "weight_decay": 0.01,
-            "max_grad_norm": 1.0,
-            "fp16": not is_bf16_supported(),
-            "bf16": is_bf16_supported(),
-            "logging_steps": 5,
-            "save_strategy": "steps",
-            "save_steps": args.save_steps,
-            "save_total_limit": 2,
-            "eval_strategy": "steps" if has_val else "no",
-            "eval_steps": args.save_steps if has_val else None,
-            "load_best_model_at_end": has_val,
-            "metric_for_best_model": "eval_loss" if has_val else None,
-            "greater_is_better": False if has_val else None,
-            "output_dir": str(out_dir),
-            "optim": "adamw_8bit",
-            "remove_unused_columns": False,
-            "dataset_text_field": "",
-            "dataset_kwargs": {"skip_prepare_dataset": True},
-            "max_seq_length": 2048,
-            "dataloader_num_workers": 0,
-            "dataloader_drop_last": (world_size > 1),
-            "ddp_find_unused_parameters": False,
-            "seed": args.split_seed,
-            "report_to": "none",
-        }
-        valid_sft_params = inspect.signature(SFTConfig.__init__).parameters
-        filtered_sft = {k: v for k, v in sft_kwargs.items() if k in valid_sft_params and v is not None}
-        if "eval_strategy" not in valid_sft_params and "evaluation_strategy" in valid_sft_params:
-            filtered_sft["evaluation_strategy"] = "steps" if has_val else "no"
-        sft_args = SFTConfig(**filtered_sft)
+        sft_args = SFTConfig(
+            **build_sft_config_kwargs(
+                SFTConfig,
+                output_dir=str(out_dir),
+                batch_size=args.batch_size,
+                grad_accum=args.grad_accum,
+                epochs=args.epochs,
+                max_steps=args.max_steps,
+                lr=args.lr,
+                save_steps=args.save_steps,
+                seed=args.split_seed,
+                world_size=world_size,
+                has_val=has_val,
+                fp16=not is_bf16_supported(),
+                bf16=is_bf16_supported(),
+                use_unsloth_vlm_defaults=True,
+            )
+        )
 
         collator = build_vision_collator(UnslothVisionDataCollator, model, tokenizer, args.base_model)
         callbacks = (
@@ -491,13 +577,16 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
             else []
         )
         trainer = SFTTrainer(
-            model=model,
-            tokenizer=tokenizer,
-            data_collator=collator,
-            train_dataset=train_dataset,
-            eval_dataset=val_dataset if has_val else None,
-            callbacks=callbacks,
-            args=sft_args,
+            **build_sft_trainer_kwargs(
+                SFTTrainer,
+                model=model,
+                tokenizer=tokenizer,
+                data_collator=collator,
+                train_dataset=train_dataset,
+                eval_dataset=val_dataset if has_val else None,
+                callbacks=callbacks,
+                args=sft_args,
+            )
         )
         trainer_stats = trainer.train(resume_from_checkpoint=resume_ckpt)
         best_ckpt = str(getattr(trainer.state, "best_model_checkpoint", "") or "")
@@ -547,26 +636,35 @@ def train_vlm_qlora(args: argparse.Namespace) -> None:
             batch["labels"] = labels
             return batch
 
-        trainer = SFTTrainer(
-            model=model,
-            args=SFTConfig(
+        has_val = val_dataset is not None and len(val_dataset) > 0
+        sft_args = SFTConfig(
+            **build_sft_config_kwargs(
+                SFTConfig,
                 output_dir=str(out_dir),
-                per_device_train_batch_size=args.batch_size,
-                gradient_accumulation_steps=args.grad_accum,
-                num_train_epochs=args.epochs,
+                batch_size=args.batch_size,
+                grad_accum=args.grad_accum,
+                epochs=args.epochs,
                 max_steps=args.max_steps,
-                learning_rate=args.lr,
-                lr_scheduler_type="cosine",
-                warmup_ratio=0.05,
-                fp16=torch.cuda.is_available(),
-                save_strategy="steps",
+                lr=args.lr,
                 save_steps=args.save_steps,
-                save_total_limit=2,
-                remove_unused_columns=False,
-                report_to="none",
-            ),
-            train_dataset=train_dataset,
-            data_collator=collate_fn,
+                seed=args.split_seed,
+                world_size=world_size,
+                has_val=has_val,
+                fp16=torch.cuda.is_available(),
+                bf16=False,
+                use_unsloth_vlm_defaults=False,
+            )
+        )
+        trainer = SFTTrainer(
+            **build_sft_trainer_kwargs(
+                SFTTrainer,
+                model=model,
+                tokenizer=tokenizer,
+                data_collator=collate_fn,
+                train_dataset=train_dataset,
+                eval_dataset=val_dataset if has_val else None,
+                args=sft_args,
+            )
         )
         trainer_stats = trainer.train(resume_from_checkpoint=resume_ckpt)
         log_history = list(getattr(trainer.state, "log_history", []) or [])
