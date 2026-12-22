@@ -23,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,71 @@ from ocr_utils import (
     resize_image_for_vlm,
 )
 from preprocess import preprocess_image
+
+OFFLINE_EVAL_ONLY = True
+_FORBIDDEN_LIVE_GRADING_FIELDS = frozenset(
+    {"ground_truth", "human_awarded_marks", "true_transcript", "student_name"}
+)
+_EVIDENCE_TRANSLATION = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u00a0": " ",
+    }
+)
+
+
+def offline_eval_only(fn):
+    """Mark offline-only evaluation helpers that must never run on live grading paths."""
+    fn._offline_eval_only = True
+    return fn
+
+
+def _try_import_shared_validator():
+    try:
+        from shared import grading_validator
+
+        return grading_validator
+    except ImportError:
+        return None
+
+
+def normalize_for_evidence(text: str) -> str:
+    """Normalize text for verbatim quote matching, delegating to shared when available."""
+    shared_mod = _try_import_shared_validator()
+    if shared_mod is not None:
+        return shared_mod.normalize_for_evidence(text)
+    normalized = unicodedata.normalize("NFKC", text).translate(_EVIDENCE_TRANSLATION).lower()
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def validate_live_grading_payload(payload: Any, _visited: set[int] | None = None) -> None:
+    """Guard against forbidden ground-truth/PII fields if live grading payloads are checked."""
+    shared_mod = _try_import_shared_validator()
+    if shared_mod is not None:
+        shared_mod.assert_no_forbidden_grading_fields(payload)
+        return
+    if payload is None or isinstance(payload, (str, bytes, int, float, bool)):
+        return
+    if _visited is None:
+        _visited = set()
+    obj_id = id(payload)
+    if obj_id in _visited:
+        return
+    _visited.add(obj_id)
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            if str(key).strip().lower() in _FORBIDDEN_LIVE_GRADING_FIELDS:
+                raise ValueError(f"Forbidden evaluation/PII field in live grading payload: {key}")
+            validate_live_grading_payload(value, _visited)
+    elif isinstance(payload, (list, tuple, set, frozenset)):
+        for item in payload:
+            validate_live_grading_payload(item, _visited)
+
 
 DEFAULT_RUBRIC = {
     "question_number": "Q1",
@@ -186,6 +253,7 @@ class GeminiClientWrapper:
         )
         return (resp.text or "").strip()
 
+    @offline_eval_only
     def judge_answer(
         self,
         *,
@@ -242,10 +310,10 @@ def validate_judge_output(
         warnings.append(f"Out of bounds marks={claimed}; clamped to [0, {max_marks}].")
         claimed = min(max(claimed, 0.0), float(max_marks))
 
-    norm_text = re.sub(r"\s+", " ", extracted_text).strip().lower()
+    norm_text = normalize_for_evidence(extracted_text)
     missing_quotes = []
     for item in breakdown:
-        quote = re.sub(r"\s+", " ", str(item.get("quote", ""))).strip().lower()
+        quote = normalize_for_evidence(str(item.get("quote", "")))
         if float(item.get("awarded_marks", 0.0)) > 0 and quote and quote not in norm_text:
             missing_quotes.append(item.get("quote", ""))
     if missing_quotes:
