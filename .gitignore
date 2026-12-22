@@ -4,6 +4,7 @@ __pycache__/
 checkpoints/
 _kaggle_lake/
 .lake_cache/
-eval_report*.json
+/eval_report*.json
+!/reports/*.json
 .env
 .gravitas/

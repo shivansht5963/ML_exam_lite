@@ -1,0 +1,22 @@
+{
+  "id": "shivanshtiwari907/notebook67a302d240",
+  "id_no": 150224206,
+  "title": "notebook67a302d240",
+  "code_file": "notebook67a302d240.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [
+    "shivanshtiwari907/exam-ocr-datalake"
+  ],
+  "kernel_sources": [],
+  "competition_sources": [],
+  "model_sources": [],
+  "machine_shape": "NvidiaTeslaT4"
+}
