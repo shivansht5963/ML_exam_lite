@@ -1,0 +1,27 @@
+{
+  "review_strike": {
+    "threshold": 0.5,
+    "tp": 30,
+    "fn": 0,
+    "fp": 9,
+    "tn": 33,
+    "errors": {
+      "underline": 4,
+      "continued": 3,
+      "plain": 2
+    }
+  },
+  "diagram": {
+    "threshold": 0.2,
+    "tp": 18,
+    "fn": 0,
+    "fp": 0,
+    "tn": 54,
+    "errors": {}
+  },
+  "unlabelled_word_check": {
+    "count": 200,
+    "review_strike": 0,
+    "diagram": 0
+  }
+}
